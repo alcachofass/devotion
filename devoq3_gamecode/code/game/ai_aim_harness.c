@@ -189,8 +189,32 @@ static void BotAimHarness_ComputeRailLeadPoint(bot_state_t *bs, vec3_t leadPoint
 #define AIMH_TRACK_DELTA_MAX_STEP		96.0f
 #define AIMH_TRACK_VEL_SMOOTH			0.55f
 #define AIMH_TRACK_LIVE_VEL_BLEND			0.22f
+/* Machinegun focus: pursuit lag eases between a locked-on phase (hits a strafe)
+ * and an inattentive phase (falls behind). Phase length and ease speed are
+ * re-rolled each phase. Distance only scales how far behind a lapse falls.
+ * Lead velocity is still held across a strafe reversal. */
+#define AIMH_MG_LAG_TAU_NEAR			0.070f
+#define AIMH_MG_LAG_TAU_FAR			0.150f
+#define AIMH_MG_LAG_TAU_FLOOR			0.012f
+#define AIMH_MG_LAG_DIST_NEAR			256.0f
+#define AIMH_MG_LAG_DIST_FAR			800.0f
+#define AIMH_MG_LAG_SNAP_DIST			192.0f
+#define AIMH_MG_LAG_SNAP_DT			0.30f
+#define AIMH_MG_VEL_REVERSE_HOLD		0.150f
+#define AIMH_MG_REVERSE_SPEED			80.0f
+#define AIMH_MG_FOCUS_HIGH_MIN			0.88f
+#define AIMH_MG_FOCUS_HIGH_MAX			1.0f
+#define AIMH_MG_FOCUS_LOW_MIN			0.0f
+#define AIMH_MG_FOCUS_LOW_MAX			0.32f
+#define AIMH_MG_FOCUS_HIGH_TIME_MIN		0.65f
+#define AIMH_MG_FOCUS_HIGH_TIME_MAX		1.45f
+#define AIMH_MG_FOCUS_LOW_TIME_MIN		0.32f
+#define AIMH_MG_FOCUS_LOW_TIME_MAX		0.85f
+#define AIMH_MG_FOCUS_TAU_MIN			0.11f
+#define AIMH_MG_FOCUS_TAU_MAX			0.34f
 
-/* MG/LG hit-feedback lead trim: shoot -> observe -> adjust over hundreds of ms. */
+/* MG/LG hit-feedback lead trim: shoot -> observe -> adjust over hundreds of ms.
+ * Machinegun freezes the scale at 1 — see BotAimHarness_GetTrackLeadSec. */
 #define AIMH_RECAL_INTERVAL			0.52f
 #define AIMH_RECAL_INITIAL_DELAY		0.38f
 #define AIMH_RECAL_LEAD_STEP			0.034f
@@ -1246,6 +1270,51 @@ static void BotAimHarness_ClearTrackingAimState(bot_state_t *bs) {
 	bs->aimh_prev_aimtarget_time = 0.0f;
 	bs->aimh_aimtarget_sample_time = 0.0f;
 	bs->aimh_prev_aimtarget_valid = qfalse;
+	VectorClear(bs->aimh_mg_lag_point);
+	bs->aimh_mg_lag_time = 0.0f;
+	bs->aimh_mg_lag_valid = qfalse;
+	bs->aimh_mg_vel_hold_until = 0.0f;
+	bs->aimh_mg_focus = 0.0f;
+	bs->aimh_mg_focus_goal = 0.0f;
+	bs->aimh_mg_focus_tau = 0.0f;
+	bs->aimh_mg_focus_next = 0.0f;
+	bs->aimh_mg_focus_high = qfalse;
+}
+
+/*
+ * Machinegun strafe flip: keep the lead velocity that was already dialed in
+ * for a short hold, then let the normal blend pick up the new direction.
+ * A hold in progress is not extended, or a continuing reversal would never end.
+ * Returns qtrue when the caller should leave aimh_track_vel alone.
+ */
+static qboolean BotAimHarness_MgTrackVelHeld(bot_state_t *bs, const vec3_t newVel) {
+	vec3_t oldH, newH;
+	float oldSp, newSp, dot, now;
+
+	if (!BotAimHarness_UsingMachinegun(bs)) {
+		return qfalse;
+	}
+	now = FloatTime();
+	if (bs->aimh_mg_vel_hold_until > now) {
+		return qtrue;
+	}
+	oldH[0] = bs->aimh_track_vel[0];
+	oldH[1] = bs->aimh_track_vel[1];
+	oldH[2] = 0.0f;
+	newH[0] = newVel[0];
+	newH[1] = newVel[1];
+	newH[2] = 0.0f;
+	oldSp = VectorLength(oldH);
+	newSp = VectorLength(newH);
+	if (oldSp < AIMH_MG_REVERSE_SPEED || newSp < AIMH_MG_REVERSE_SPEED) {
+		return qfalse;
+	}
+	dot = DotProduct(oldH, newH);
+	if (dot >= 0.0f) {
+		return qfalse;
+	}
+	bs->aimh_mg_vel_hold_until = now + AIMH_MG_VEL_REVERSE_HOLD;
+	return qtrue;
 }
 
 static void BotAimHarness_RefreshTrackVelocityLive(bot_state_t *bs) {
@@ -1266,6 +1335,9 @@ static void BotAimHarness_RefreshTrackVelocityLive(bot_state_t *bs) {
 	VectorScale(relDir, relSpeed, vRel);
 	vRel[2] *= 0.20f;
 	BotAimHarness_ClampTrackVelocity(vRel);
+	if (BotAimHarness_MgTrackVelHeld(bs, vRel)) {
+		return;
+	}
 	blend = AIMH_TRACK_LIVE_VEL_BLEND;
 	bs->aimh_track_vel[0] += (vRel[0] - bs->aimh_track_vel[0]) * blend;
 	bs->aimh_track_vel[1] += (vRel[1] - bs->aimh_track_vel[1]) * blend;
@@ -1320,7 +1392,9 @@ static void BotAimHarness_UpdateTrackVelocity(bot_state_t *bs) {
 	deltaSpeed = VectorLength(vDelta);
 	relSpeed = VectorLength(vRel);
 	if (deltaSpeed < 1.0f && relSpeed < 1.0f) {
-		VectorClear(bs->aimh_track_vel);
+		if (!BotAimHarness_MgTrackVelHeld(bs, vRel)) {
+			VectorClear(bs->aimh_track_vel);
+		}
 		return;
 	}
 
@@ -1337,6 +1411,9 @@ static void BotAimHarness_UpdateTrackVelocity(bot_state_t *bs) {
 	VectorScale(vDelta, wDelta, vBlend);
 	VectorMA(vBlend, wRel, vRel, vBlend);
 	BotAimHarness_ClampTrackVelocity(vBlend);
+	if (BotAimHarness_MgTrackVelHeld(bs, vBlend)) {
+		return;
+	}
 
 	smooth = AIMH_TRACK_VEL_SMOOTH;
 	if (!bs->aimh_prev_aimtarget_valid) {
@@ -1385,6 +1462,11 @@ void BotAimHarness_CommitAimTargetSample(bot_state_t *bs) {
 static float BotAimHarness_GetTrackLeadSec(bot_state_t *bs) {
 	float leadSec;
 
+	/* Hit-feedback trim learns strafe timing. Machinegun keeps nominal lead. */
+	if (BotAimHarness_UsingMachinegun(bs)) {
+		bs->aimh_recal_lead_scale = 1.0f;
+	}
+
 	leadSec = AIMH_TRACK_LEAD_SEC_ELITE + AIMH_TRACK_LAG_COMP_SEC;
 	leadSec *= (0.55f + 0.45f * bs->aimh_aim_skill);
 	leadSec *= bs->aimh_recal_lead_scale;
@@ -1405,6 +1487,10 @@ static void BotAimHarness_TickHitRecalibration(bot_state_t *bs) {
 		return;
 	}
 	if (!BotAimHarness_UsingTrackingHitscan(bs)) {
+		return;
+	}
+	if (BotAimHarness_UsingMachinegun(bs)) {
+		bs->aimh_recal_lead_scale = 1.0f;
 		return;
 	}
 
@@ -1478,6 +1564,121 @@ static void BotAimHarness_TickHitRecalibration(bot_state_t *bs) {
 	}
 }
 
+static float BotAimHarness_MgRandRange(float lo, float hi) {
+	return lo + (hi - lo) * random();
+}
+
+/* Next attention phase. High focus tracks the live lead; low focus falls behind. */
+static void BotAimHarness_MgBeginFocusPhase(bot_state_t *bs, qboolean high, float now) {
+	bs->aimh_mg_focus_high = high;
+	bs->aimh_mg_focus_tau = BotAimHarness_MgRandRange(AIMH_MG_FOCUS_TAU_MIN,
+		AIMH_MG_FOCUS_TAU_MAX);
+	if (high) {
+		bs->aimh_mg_focus_goal = BotAimHarness_MgRandRange(AIMH_MG_FOCUS_HIGH_MIN,
+			AIMH_MG_FOCUS_HIGH_MAX);
+		bs->aimh_mg_focus_next = now + BotAimHarness_MgRandRange(
+			AIMH_MG_FOCUS_HIGH_TIME_MIN, AIMH_MG_FOCUS_HIGH_TIME_MAX);
+	} else {
+		bs->aimh_mg_focus_goal = BotAimHarness_MgRandRange(AIMH_MG_FOCUS_LOW_MIN,
+			AIMH_MG_FOCUS_LOW_MAX);
+		bs->aimh_mg_focus_next = now + BotAimHarness_MgRandRange(
+			AIMH_MG_FOCUS_LOW_TIME_MIN, AIMH_MG_FOCUS_LOW_TIME_MAX);
+	}
+}
+
+static void BotAimHarness_MgAdvanceFocus(bot_state_t *bs, float now, float dt) {
+	float alpha;
+
+	if (bs->aimh_mg_focus_next <= 0.0f) {
+		/* Open the fight already settling onto the target, not already behind it. */
+		bs->aimh_mg_focus = 0.70f;
+		BotAimHarness_MgBeginFocusPhase(bs, qtrue, now);
+	}
+	if (now >= bs->aimh_mg_focus_next) {
+		BotAimHarness_MgBeginFocusPhase(bs, bs->aimh_mg_focus_high ? qfalse : qtrue, now);
+	}
+	if (dt <= 0.0f) {
+		return;
+	}
+	if (bs->aimh_mg_focus_tau < 0.001f) {
+		bs->aimh_mg_focus_tau = AIMH_MG_FOCUS_TAU_MIN;
+	}
+	alpha = dt / (dt + bs->aimh_mg_focus_tau);
+	bs->aimh_mg_focus += (bs->aimh_mg_focus_goal - bs->aimh_mg_focus) * alpha;
+	if (bs->aimh_mg_focus < 0.0f) {
+		bs->aimh_mg_focus = 0.0f;
+	} else if (bs->aimh_mg_focus > 1.0f) {
+		bs->aimh_mg_focus = 1.0f;
+	}
+}
+
+/*
+ * One-pole lag of the live machinegun aim point. Lag time is the distance-scaled
+ * maximum multiplied by (1 - focus), so a locked-on phase sits on the lead and a
+ * lapse falls behind. Focus eases; the aim point is not snapped between phases.
+ * A long gap or a teleport snaps, so the point is not dragged across the map.
+ * Repeated calls at the same server time return the same point.
+ */
+static void BotAimHarness_LagMachinegunAimPoint(bot_state_t *bs, const vec3_t livePoint,
+		vec3_t out) {
+	aas_entityinfo_t entinfo;
+	vec3_t delta;
+	float now, dt, dist, far, tau, alpha, jump;
+
+	if (!BotAimHarness_UsingMachinegun(bs)) {
+		VectorCopy(livePoint, out);
+		return;
+	}
+
+	now = FloatTime();
+	if (!bs->aimh_mg_lag_valid) {
+		VectorCopy(livePoint, bs->aimh_mg_lag_point);
+		bs->aimh_mg_lag_time = now;
+		bs->aimh_mg_lag_valid = qtrue;
+		BotAimHarness_MgAdvanceFocus(bs, now, 0.0f);
+		VectorCopy(livePoint, out);
+		return;
+	}
+
+	dt = now - bs->aimh_mg_lag_time;
+	if (dt < 0.0f) {
+		dt = 0.0f;
+	}
+	if (dt <= 0.0f) {
+		VectorCopy(bs->aimh_mg_lag_point, out);
+		return;
+	}
+
+	BotAimHarness_MgAdvanceFocus(bs, now, dt);
+
+	VectorSubtract(livePoint, bs->aimh_mg_lag_point, delta);
+	jump = VectorLength(delta);
+	if (dt >= AIMH_MG_LAG_SNAP_DT || jump >= AIMH_MG_LAG_SNAP_DIST) {
+		VectorCopy(livePoint, bs->aimh_mg_lag_point);
+		bs->aimh_mg_lag_time = now;
+		VectorCopy(livePoint, out);
+		return;
+	}
+
+	dist = AIMH_MG_LAG_DIST_FAR;
+	if (bs->enemy >= 0 && bs->enemy < MAX_CLIENTS) {
+		BotEntityInfo(bs->enemy, &entinfo);
+		if (entinfo.valid) {
+			dist = BotAimHarness_EnemyHorizDist(bs, &entinfo);
+		}
+	}
+	far = BotAimHarness_Smoothstep(AIMH_MG_LAG_DIST_NEAR, AIMH_MG_LAG_DIST_FAR, dist);
+	tau = BotAimHarness_Lerp(AIMH_MG_LAG_TAU_NEAR, AIMH_MG_LAG_TAU_FAR, far);
+	tau *= (1.0f - bs->aimh_mg_focus);
+	if (tau < AIMH_MG_LAG_TAU_FLOOR) {
+		tau = AIMH_MG_LAG_TAU_FLOOR;
+	}
+	alpha = dt / (dt + tau);
+	VectorMA(bs->aimh_mg_lag_point, alpha, delta, bs->aimh_mg_lag_point);
+	bs->aimh_mg_lag_time = now;
+	VectorCopy(bs->aimh_mg_lag_point, out);
+}
+
 static void BotAimHarness_GetLiveTrackingAimPoint(bot_state_t *bs, vec3_t aimPoint) {
 	aas_entityinfo_t entinfo;
 	vec3_t base;
@@ -1508,6 +1709,9 @@ static void BotAimHarness_GetLiveTrackingAimPoint(bot_state_t *bs, vec3_t aimPoi
 	VectorCopy(base, aimPoint);
 	if (VectorLengthSquared(bs->aimh_track_vel) > 1.0f) {
 		VectorMA(base, leadSec, bs->aimh_track_vel, aimPoint);
+	}
+	if (BotAimHarness_UsingMachinegun(bs)) {
+		BotAimHarness_LagMachinegunAimPoint(bs, aimPoint, aimPoint);
 	}
 }
 

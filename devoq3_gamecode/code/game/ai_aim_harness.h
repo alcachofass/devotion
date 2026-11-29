@@ -14,8 +14,11 @@ when roaming, live aim point when fighting — MG/LG tracking extrap, rail inter
 entity origin2 + EXTFL_BOT_AIM_DEBUG; cg_debugBotAim draws green = wish, yellow (bit 4) = crosshair.
 
 Combat fire: suppressive — fire when tracking unless LOS is obviously blocked; MG/LG
-hold +attack each input frame (only drop hold when blocked). MG/LG: slow hit-feedback
+hold +attack each input frame (only drop hold when blocked). LG: slow hit-feedback
 lead trim (observe ~0.5s windows) nudges tracking lead when shots miss a moving target.
+MG: same live tracker, but pursuit lag follows a focus value that eases between
+locked-on and inattentive (random phase length and ease speed). Track velocity is
+held across a strafe flip, and hit-feedback lead trim stays at 1.
 Rail/RL/SG shot urgency: after weapon reload + grace on target without firing,
 tracking/trace tolerances widen so bots take good-enough shots. Rail: live lead-and-wait
 intercept; fire on bbox trace hit only.
