@@ -19,6 +19,7 @@ Shared cursor, catcher, and drawer animation are in cg_overlay.c.
 #define SPEC_BTN_GAP			4
 #define SPEC_SUB_H				10
 #define SPEC_MENU_REFRESH_MSEC	1000
+#define SPEC_FOLLOW_WAIT_MSEC	1000
 #define SPEC_LEFT_TAB_GAP		4
 
 typedef enum {
@@ -63,6 +64,10 @@ static int				dc_specMenuHover = -1;
 static int				dc_specMenuList[MAX_CLIENTS];
 static int				dc_specMenuCount;
 static int				dc_specMenuRefreshMs;
+static int				dc_specLastFollow = -1;
+static int				dc_specFollowWant = -1;
+static int				dc_specFollowWantMs;
+static int				dc_specFollowStep;
 static char				dc_specPlayersBtnLabel[MAX_NAME_LENGTH + 8];
 static int				dc_specBarHover = -1;
 static qboolean			dc_specDrawerReady;
@@ -725,6 +730,9 @@ static void DemoCtrl_SpecEndSession( void ) {
 	dc_specMenuHover = -1;
 	dc_specMenuCount = 0;
 	dc_specMenuRefreshMs = 0;
+	dc_specFollowWant = -1;
+	dc_specFollowWantMs = 0;
+	dc_specFollowStep = 0;
 	dc_specAttackDown = qfalse;
 	dc_specAttackLatch = qfalse;
 	dc_specDrawerReady = qfalse;
@@ -1038,9 +1046,21 @@ static void DemoCtrl_SpecCamClear( void ) {
 	CG_Orbit_Clear();
 }
 
+static void DemoCtrl_SpecFollowCancel( void ) {
+	if ( dc_specFollowWant >= 0 && !DemoCtrl_SpecFollowing() ) {
+		trap_SendConsoleCommand( "follow\n" );
+	}
+	dc_specFollowWant = -1;
+	dc_specFollowWantMs = 0;
+	dc_specFollowStep = 0;
+}
+
+static qboolean DemoCtrl_SpecBeginFollow( void );
+
 static void DemoCtrl_SpecActivate( int action ) {
 	switch ( action ) {
 	case SPEC_FREE:
+		DemoCtrl_SpecFollowCancel();
 		dc_specRig = qfalse;
 		dc_specOrbitLook = qfalse;
 		DemoCtrl_SpecCamClear();
@@ -1056,6 +1076,9 @@ static void DemoCtrl_SpecActivate( int action ) {
 		if ( !dc_specRig && !CG_Orbit_Active() && !CG_Orbit_ChaseActive() && DemoCtrl_SpecFollowing() ) {
 			break;
 		}
+		if ( !DemoCtrl_SpecFollowing() && !DemoCtrl_SpecBeginFollow() ) {
+			break;
+		}
 		dc_specRig = qfalse;
 		dc_specOrbitLook = qfalse;
 		DemoCtrl_SpecCamClear();
@@ -1064,17 +1087,19 @@ static void DemoCtrl_SpecActivate( int action ) {
 		if ( !dc_specRig && !CG_Orbit_Active() && CG_Orbit_ChaseActive() && DemoCtrl_SpecFollowing() ) {
 			break;
 		}
+		if ( !DemoCtrl_SpecFollowing() && !DemoCtrl_SpecBeginFollow() ) {
+			break;
+		}
 		dc_specRig = qfalse;
 		dc_specOrbitLook = qfalse;
 		CG_Orbit_Set( qfalse );
 		CG_Orbit_Chase_Set( qtrue );
 		break;
 	case SPEC_ORBIT:
-		if ( !DemoCtrl_SpecFollowing() ) {
-			CG_Printf( "Follow a player to use the orbit camera\n" );
+		if ( CG_Orbit_Active() && dc_specOrbitLook && DemoCtrl_SpecFollowing() ) {
 			break;
 		}
-		if ( CG_Orbit_Active() && dc_specOrbitLook ) {
+		if ( !DemoCtrl_SpecFollowing() && !DemoCtrl_SpecBeginFollow() ) {
 			break;
 		}
 		dc_specRig = qfalse;
@@ -1095,6 +1120,7 @@ static void DemoCtrl_SpecActivate( int action ) {
 			CG_Printf( "No dynamic cameras defined for this map\n" );
 			break;
 		}
+		DemoCtrl_SpecFollowCancel();
 		dc_specOrbitLook = qfalse;
 		DemoCtrl_SpecCamClear();
 		dc_specRig = qtrue;
@@ -1102,6 +1128,7 @@ static void DemoCtrl_SpecActivate( int action ) {
 		Overlay_Wake();
 		break;
 	case SPEC_QUEUE:
+		DemoCtrl_SpecFollowCancel();
 		DemoCtrl_SpecCamClear();
 		if ( cg.spectatorGroup == SPECTATORGROUP_QUEUED ) {
 			trap_SendConsoleCommand( "team spectator\n" );
@@ -1110,6 +1137,7 @@ static void DemoCtrl_SpecActivate( int action ) {
 		}
 		break;
 	case SPEC_RED:
+		DemoCtrl_SpecFollowCancel();
 		DemoCtrl_SpecCamClear();
 		if ( cg.spectatorGroup == SPECTATORGROUP_QUEUED_RED ) {
 			trap_SendConsoleCommand( "team spectator\n" );
@@ -1118,6 +1146,7 @@ static void DemoCtrl_SpecActivate( int action ) {
 		}
 		break;
 	case SPEC_BLUE:
+		DemoCtrl_SpecFollowCancel();
 		DemoCtrl_SpecCamClear();
 		if ( cg.spectatorGroup == SPECTATORGROUP_QUEUED_BLUE ) {
 			trap_SendConsoleCommand( "team spectator\n" );
@@ -1351,6 +1380,107 @@ static int DemoCtrl_SpecCollect( int *out, int max ) {
 		DemoCtrl_SpecSortList( out, n );
 	}
 	return n;
+}
+
+static qboolean DemoCtrl_SpecClientFollowable( int clientNum ) {
+	if ( clientNum < 0 || clientNum >= MAX_CLIENTS || clientNum == cg.clientNum ) {
+		return qfalse;
+	}
+	if ( !Overlay_ClientConnected( clientNum ) ) {
+		return qfalse;
+	}
+	if ( cgs.clientinfo[clientNum].team == TEAM_SPECTATOR ) {
+		return qfalse;
+	}
+	if ( CG_SpecMenuClientEliminated( clientNum ) ) {
+		return qfalse;
+	}
+	return qtrue;
+}
+
+static int DemoCtrl_SpecPickFollow( void ) {
+	int	list[MAX_CLIENTS];
+	int	n;
+	int	i;
+
+	if ( DemoCtrl_SpecClientFollowable( dc_specLastFollow ) ) {
+		return dc_specLastFollow;
+	}
+	n = DemoCtrl_SpecCollect( list, MAX_CLIENTS );
+	for ( i = 0; i < n; i++ ) {
+		if ( DemoCtrl_SpecClientFollowable( list[i] ) ) {
+			return list[i];
+		}
+	}
+	return -1;
+}
+
+static void DemoCtrl_SpecNoteFollow( int clientNum ) {
+	int	now;
+
+	dc_specLastFollow = clientNum;
+	dc_specFollowWant = clientNum;
+	dc_specFollowStep = 0;
+	now = trap_Milliseconds();
+	dc_specFollowWantMs = now ? now : 1;
+}
+
+static qboolean DemoCtrl_SpecBeginFollow( void ) {
+	int	client;
+
+	if ( DemoCtrl_SpecFollowing() ) {
+		return qtrue;
+	}
+	client = DemoCtrl_SpecPickFollow();
+	if ( client < 0 ) {
+		CG_Printf( "No players to follow\n" );
+		return qfalse;
+	}
+	trap_SendConsoleCommand( va( "follow %d\n", client ) );
+	DemoCtrl_SpecNoteFollow( client );
+	return qtrue;
+}
+
+/*
+Follow is a server command, so the camera mode is applied locally before
+PMF_FOLLOW arrives. Hold that request long enough for the snapshot, then
+ask the server to pick any legal player if the first choice was rejected.
+*/
+static void DemoCtrl_SpecFollowTick( qboolean following ) {
+	int	now;
+	int	elapsed;
+	int	clientNum;
+
+	if ( following ) {
+		if ( cg.snap ) {
+			clientNum = cg.snap->ps.clientNum;
+			if ( clientNum >= 0 && clientNum < MAX_CLIENTS && clientNum != cg.clientNum ) {
+				dc_specLastFollow = clientNum;
+			}
+		}
+		dc_specFollowWant = -1;
+		dc_specFollowWantMs = 0;
+		dc_specFollowStep = 0;
+		return;
+	}
+	if ( dc_specFollowWant < 0 ) {
+		return;
+	}
+	now = trap_Milliseconds();
+	elapsed = now - dc_specFollowWantMs;
+	if ( elapsed < SPEC_FOLLOW_WAIT_MSEC ) {
+		return;
+	}
+	if ( !dc_specFollowStep ) {
+		dc_specFollowStep = 1;
+		dc_specFollowWantMs = now ? now : 1;
+		trap_SendConsoleCommand( "follownext\n" );
+		return;
+	}
+	DemoCtrl_SpecFollowCancel();
+	dc_specOrbitLook = qfalse;
+	DemoCtrl_SpecCamClear();
+	CG_Printf( "No players to follow\n" );
 }
 
 static void DemoCtrl_SpecMenuClose( void ) {
@@ -2264,6 +2394,7 @@ static void DemoCtrl_SpecFrame( void ) {
 	}
 
 	following = DemoCtrl_SpecFollowing();
+	DemoCtrl_SpecFollowTick( following );
 	/*
 	   Dynamic cam hides the game HUD unless it is sitting on a player view.
 	   1st, 3rd, orbit, and free look do not. The previous cg_draw2D / cg_drawGun
@@ -2274,10 +2405,10 @@ static void DemoCtrl_SpecFrame( void ) {
 	} else {
 		CG_SpecHud_CamRelease();
 	}
-	if ( !following && !dc_specRig ) {
+	if ( !following && !dc_specRig && dc_specFollowWant < 0 ) {
 		CG_Orbit_Chase_Set( qfalse );
 	}
-	if ( dc_specOrbitLook && ( !CG_Orbit_Active() || !following ) ) {
+	if ( dc_specOrbitLook && ( !CG_Orbit_Active() || ( !following && dc_specFollowWant < 0 ) ) ) {
 		dc_specOrbitLook = qfalse;
 	}
 	if ( ( following || dc_specRig ) && !dc_specOrbitLook ) {
@@ -2450,6 +2581,7 @@ static qboolean DemoCtrl_SpecKey( int key, qboolean down ) {
 		if ( dc_specMenuHover >= 0 && dc_specMenuHover < dc_specMenuCount
 				&& !CG_SpecMenuClientEliminated( dc_specMenuList[dc_specMenuHover] ) ) {
 			trap_SendConsoleCommand( va( "follow %d\n", dc_specMenuList[dc_specMenuHover] ) );
+			DemoCtrl_SpecNoteFollow( dc_specMenuList[dc_specMenuHover] );
 			DemoCtrl_SpecMenuClose();
 			return qtrue;
 		}
