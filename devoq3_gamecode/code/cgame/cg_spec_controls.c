@@ -69,10 +69,116 @@ static qboolean			dc_specDrawerReady;
 static int				dc_specShotHide;
 static int				dc_specDispHover = -1;
 static int				dc_specEditHover = -1;
-static int				dc_specHudDraw2D;
-static int				dc_specHudDrawGun;
-static qboolean			dc_specHudSaved;
 static int				dc_specTimersSaved;
+
+/*
+Spectator and replay camera modes hide cg_draw2D / cg_drawGun, then put the
+previous values back on the way out. Those values used to live in VM statics.
+map_restart wipes the VM (and often does so before the spectator session can
+shut down), while the cvars stay at 0, so a queued player spawns with no HUD.
+The hold is stored in cvars at the moment of hiding. CG_Init and leaving
+spectator both release it.
+*/
+#define SPEC_HUD_USER_CVAR	"cg_specHudUser"
+#define SPEC_HUD_CAM_CVAR	"cg_specHudCam"
+
+static qboolean SpecHud_ParseHold( const char *cvar, int *draw2D, int *drawGun ) {
+	char	buf[64];
+	char	*space;
+
+	trap_Cvar_VariableStringBuffer( cvar, buf, sizeof( buf ) );
+	if ( !buf[0] ) {
+		return qfalse;
+	}
+	space = strchr( buf, ' ' );
+	if ( !space || !space[1] ) {
+		trap_Cvar_Set( cvar, "" );
+		return qfalse;
+	}
+	*space = '\0';
+	*draw2D = atoi( buf );
+	*drawGun = atoi( space + 1 );
+	return qtrue;
+}
+
+static void SpecHud_WriteHold( const char *cvar, int draw2D, int drawGun ) {
+	trap_Cvar_Set( cvar, va( "%d %d", draw2D, drawGun ) );
+}
+
+static void SpecHud_RestorePair( int draw2D, int drawGun, qboolean forceDraw2D ) {
+	if ( draw2D || forceDraw2D ) {
+		CG_Cvar_SetAndUpdate( "cg_draw2D", va( "%d", draw2D ? draw2D : 1 ) );
+	}
+	if ( drawGun ) {
+		CG_Cvar_SetAndUpdate( "cg_drawGun", va( "%d", drawGun ) );
+	}
+}
+
+void CG_SpecHud_UserToggle( void ) {
+	int	draw2D;
+	int	drawGun;
+
+	if ( cg_draw2D.integer || cg_drawGun.integer ) {
+		if ( !SpecHud_ParseHold( SPEC_HUD_USER_CVAR, &draw2D, &drawGun ) ) {
+			SpecHud_WriteHold( SPEC_HUD_USER_CVAR, cg_draw2D.integer, cg_drawGun.integer );
+		}
+		if ( cg_draw2D.integer ) {
+			CG_Cvar_SetAndUpdate( "cg_draw2D", "0" );
+		}
+		if ( cg_drawGun.integer ) {
+			CG_Cvar_SetAndUpdate( "cg_drawGun", "0" );
+		}
+		return;
+	}
+	if ( SpecHud_ParseHold( SPEC_HUD_USER_CVAR, &draw2D, &drawGun ) ) {
+		trap_Cvar_Set( SPEC_HUD_USER_CVAR, "" );
+		SpecHud_RestorePair( draw2D, drawGun, qtrue );
+		return;
+	}
+	CG_Cvar_SetAndUpdate( "cg_draw2D", "1" );
+	CG_Cvar_SetAndUpdate( "cg_drawGun", "1" );
+}
+
+void CG_SpecHud_CamHold( void ) {
+	int	draw2D;
+	int	drawGun;
+
+	if ( SpecHud_ParseHold( SPEC_HUD_CAM_CVAR, &draw2D, &drawGun ) ) {
+		return;
+	}
+	SpecHud_WriteHold( SPEC_HUD_CAM_CVAR, cg_draw2D.integer, cg_drawGun.integer );
+	if ( cg_draw2D.integer ) {
+		CG_Cvar_SetAndUpdate( "cg_draw2D", "0" );
+	}
+	if ( cg_drawGun.integer ) {
+		CG_Cvar_SetAndUpdate( "cg_drawGun", "0" );
+	}
+}
+
+void CG_SpecHud_CamRelease( void ) {
+	int	draw2D;
+	int	drawGun;
+
+	if ( !SpecHud_ParseHold( SPEC_HUD_CAM_CVAR, &draw2D, &drawGun ) ) {
+		return;
+	}
+	trap_Cvar_Set( SPEC_HUD_CAM_CVAR, "" );
+	SpecHud_RestorePair( draw2D, drawGun, qfalse );
+}
+
+void CG_SpecHud_ReleaseHeld( void ) {
+	int	draw2D;
+	int	drawGun;
+
+	/* Camera hold first, then the explicit HUD toggle, so a toggle that
+	   happened while a camera mode had already hidden the HUD wins. */
+	CG_SpecHud_CamRelease();
+	if ( !SpecHud_ParseHold( SPEC_HUD_USER_CVAR, &draw2D, &drawGun ) ) {
+		return;
+	}
+	trap_Cvar_Set( SPEC_HUD_USER_CVAR, "" );
+	SpecHud_RestorePair( draw2D, drawGun, qtrue );
+}
 
 static int DemoCtrl_SpecActions( int *actions, int max );
 static int DemoCtrl_SpecRowShift( int action );
@@ -639,6 +745,7 @@ static void DemoCtrl_SpecEndSession( void ) {
 	CG_SpawnEdit_SetSidebarOpen( qfalse );
 	CG_DemoCams_SetShow( qfalse );
 	Overlay_ReleaseCatcher();
+	CG_SpecHud_ReleaseHeld();
 }
 
 static qboolean DemoCtrl_SpecFollowing( void ) {
@@ -1659,19 +1766,7 @@ static void DemoCtrl_SpecDispActivate( int action ) {
 		}
 		break;
 	case SPEC_DISP_HUD:
-		if ( cg_draw2D.integer || cg_drawGun.integer ) {
-			dc_specHudDraw2D = cg_draw2D.integer;
-			dc_specHudDrawGun = cg_drawGun.integer;
-			dc_specHudSaved = qtrue;
-			trap_Cvar_Set( "cg_draw2D", "0" );
-			trap_Cvar_Set( "cg_drawGun", "0" );
-		} else if ( dc_specHudSaved ) {
-			trap_Cvar_Set( "cg_draw2D", va( "%d", dc_specHudDraw2D ? dc_specHudDraw2D : 1 ) );
-			trap_Cvar_Set( "cg_drawGun", va( "%d", dc_specHudDrawGun ) );
-		} else {
-			trap_Cvar_Set( "cg_draw2D", "1" );
-			trap_Cvar_Set( "cg_drawGun", "1" );
-		}
+		CG_SpecHud_UserToggle();
 		break;
 	case SPEC_DISP_VSOUNDS:
 		trap_Cvar_Set( "cg_visualSounds", cg_visualSounds.integer ? "0" : "1" );
@@ -2169,6 +2264,16 @@ static void DemoCtrl_SpecFrame( void ) {
 	}
 
 	following = DemoCtrl_SpecFollowing();
+	/*
+	   Dynamic cam hides the game HUD unless it is sitting on a player view.
+	   1st, 3rd, orbit, and free look do not. The previous cg_draw2D / cg_drawGun
+	   values are kept in a cvar so map_restart can put them back.
+	*/
+	if ( dc_specRig && !CG_DemoCams_UsingPlayerView() ) {
+		CG_SpecHud_CamHold();
+	} else {
+		CG_SpecHud_CamRelease();
+	}
 	if ( !following && !dc_specRig ) {
 		CG_Orbit_Chase_Set( qfalse );
 	}

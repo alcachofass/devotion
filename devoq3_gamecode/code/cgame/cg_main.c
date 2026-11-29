@@ -2686,6 +2686,10 @@ void CG_Init( int serverMessageNum, int serverCommandSequence, int clientNum ) {
 
 	CG_RegisterCvars();
 
+	/* Spectator camera modes and the HUD toggle hide cg_draw2D in cvars.
+	   The saved values have to outlive the VM wipe on map_restart. */
+	CG_SpecHud_ReleaseHeld();
+
 	CG_ItemTimersInit();
 	CG_ItemEdit_Init();
 	CG_SpawnEdit_Init();
