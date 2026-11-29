@@ -132,6 +132,15 @@ void UI_RegisterCvars( void ) {
 
 	for ( i = 0, cv = cvarTable ; i < cvarTableSize ; i++, cv++ ) {
 		trap_Cvar_Register( cv->vmCvar, cv->cvarName, cv->defaultString, cv->cvarFlags );
+		/*
+		 * An archived blank (seta server1 "") keeps the empty string and
+		 * never picks up the registration default. Blank means unset for
+		 * the three main-menu quick-connect slots.
+		 */
+		if ( !Q_stricmp( cv->cvarName, "server1" ) || !Q_stricmp( cv->cvarName, "server2" )
+			|| !Q_stricmp( cv->cvarName, "server3" ) ) {
+			UI_SetDefaultCvar( cv->cvarName, cv->defaultString );
+		}
 	}
 
 	trap_Cvar_Register( NULL, "color3", "H0", CVAR_USERINFO | CVAR_ARCHIVE );
