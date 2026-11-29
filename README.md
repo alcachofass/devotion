@@ -54,7 +54,7 @@ Clone the repo to your local drive:
 - Or use CMake with a separate build directory:
     ```
     cmake -S . -B cmake-build
-    cmake --build cmake-build
+    cmake --build cmake-build --target devotion-release
     ```
   Both commands use the existing Makefiles for the actual build. CMake-generated
   files and gamecode build products stay under `cmake-build/`, with the PK3 in
