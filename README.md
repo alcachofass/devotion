@@ -51,6 +51,18 @@ Clone the repo to your local drive:
 **On MacOS or Linux:** 
 
 - Run `make` inside the folder.
+- Or use CMake with a separate build directory:
+    ```
+    cmake -S . -B cmake-build
+    cmake --build cmake-build
+    ```
+  Both commands use the existing Makefiles for the actual build. CMake-generated
+  files and gamecode build products stay under `cmake-build/`, with the PK3 in
+  `cmake-build/artifacts/`. GNU Make and the same platform-specific tools
+  required by `make` must be installed. The direct `make` build continues to use
+  the existing `build/` paths. CMake invokes the root Makefile, so an optional
+  root-level `Makefile.local` is only read during CMake builds if defined as a target in CMakeLists.txt; it uses GNU
+  Make syntax.
 
 **On Windows:**
 
