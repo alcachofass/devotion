@@ -14,6 +14,9 @@ Shared cursor, catcher, and drawer animation are in cg_overlay.c.
 #define SPEC_DISP_COUNT			7
 #define SPEC_SHOT_HIDE_FRAMES	8
 #define SPEC_BTN_W				88
+#define SPEC_CYCLE_W			14
+#define SPEC_CYCLE_GAP			2
+#define SPEC_VIEWS_BTN_W		( SPEC_BTN_W + 2 * ( SPEC_CYCLE_W + SPEC_CYCLE_GAP ) )
 #define SPEC_LEFT_BTN_W			114
 #define SPEC_BTN_H				18
 #define SPEC_BTN_GAP			4
@@ -55,6 +58,7 @@ static qboolean			dc_specAttackDown;
 static qboolean			dc_specAttackLatch;
 static qboolean			dc_specHintShown;
 static int				dc_specHover = -1;
+static int				dc_specCycleHover = -1;
 static qboolean			dc_specMenuOpen;
 static float			dc_specMenuFrac;
 static float			dc_specMenuFrom;
@@ -281,7 +285,7 @@ static void Spec_DrawerLayout( int *bodyX, int *bodyY, int *bodyW, int *bodyH,
 				+ ( SPEC_BTN_H + SPEC_BTN_GAP ) + 6;
 	}
 	frac = specDrawer.frac;
-	*bodyW = SPEC_BTN_W + 16;
+	*bodyW = SPEC_VIEWS_BTN_W + 16;
 	*bodyY = OVERLAY_SIDE_Y - 4;
 	*tabW = OVERLAY_TAB_W;
 	*tabX = SCREEN_WIDTH - OVERLAY_TAB_W;
@@ -721,6 +725,7 @@ static void DemoCtrl_SpecEndSession( void ) {
 	dc_specOrbitLook = qfalse;
 	DemoCtrl_SpecCamClear();
 	dc_specHover = -1;
+	dc_specCycleHover = -1;
 	dc_specBarHover = -1;
 	dc_specMenuOpen = qfalse;
 	dc_specMenuFrac = 0.0f;
@@ -1056,6 +1061,7 @@ static void DemoCtrl_SpecFollowCancel( void ) {
 }
 
 static qboolean DemoCtrl_SpecBeginFollow( void );
+static void DemoCtrl_SpecPlayersBtnRect( int *x, int *y, int *w, int *h );
 
 static void DemoCtrl_SpecActivate( int action ) {
 	switch ( action ) {
@@ -1240,9 +1246,9 @@ static void DemoCtrl_SpecBtnRectBase( int index, int *x, int *y, int *w, int *h 
 	int	n;
 	int	shift;
 
-	*w = SPEC_BTN_W;
+	*w = SPEC_VIEWS_BTN_W;
 	*h = SPEC_BTN_H;
-	*x = SCREEN_WIDTH - OVERLAY_SIDE_MARGIN - SPEC_BTN_W;
+	*x = SCREEN_WIDTH - OVERLAY_SIDE_MARGIN - SPEC_VIEWS_BTN_W;
 	n = DemoCtrl_SpecActions( actions, SPEC_BTN_MAX );
 	shift = 0;
 	if ( index >= 0 && index < n ) {
@@ -1260,7 +1266,7 @@ static void DemoCtrl_SpecBtnRect( int index, int *x, int *y, int *w, int *h ) {
 	DemoCtrl_SpecBtnRectBase( index, x, y, w, h );
 	Spec_DrawerLayout( &bodyX, &bodyY, &bodyW, &bodyH,
 			&tabX, &tabY, &tabW, &tabH );
-	baseBodyX = SCREEN_WIDTH - OVERLAY_SIDE_MARGIN - SPEC_BTN_W - 8;
+	baseBodyX = SCREEN_WIDTH - OVERLAY_SIDE_MARGIN - SPEC_VIEWS_BTN_W - 8;
 	*x += bodyX - baseBodyX;
 }
 
@@ -1296,7 +1302,11 @@ static int DemoCtrl_SpecHitTest( int mx, int my ) {
 
 	n = DemoCtrl_SpecActions( actions, SPEC_BTN_MAX );
 	for ( i = 0; i < n; i++ ) {
-		DemoCtrl_SpecBtnRect( i, &x, &y, &w, &h );
+		if ( actions[i] == SPEC_PLAYERS ) {
+			DemoCtrl_SpecPlayersBtnRect( &x, &y, &w, &h );
+		} else {
+			DemoCtrl_SpecBtnRect( i, &x, &y, &w, &h );
+		}
 		if ( mx >= x && mx < x + w && my >= y && my < y + h ) {
 			return i;
 		}
@@ -1441,6 +1451,59 @@ static qboolean DemoCtrl_SpecBeginFollow( void ) {
 	return qtrue;
 }
 
+static void DemoCtrl_SpecCycleFollow( int dir ) {
+	int	list[MAX_CLIENTS];
+	int	followable[MAX_CLIENTS];
+	int	n;
+	int	count;
+	int	i;
+	int	current;
+	int	found;
+	int	next;
+
+	if ( dir != -1 && dir != 1 ) {
+		dir = 1;
+	}
+	DemoCtrl_SpecRequestScores();
+	n = DemoCtrl_SpecCollect( list, MAX_CLIENTS );
+	count = 0;
+	for ( i = 0; i < n; i++ ) {
+		if ( !DemoCtrl_SpecClientFollowable( list[i] ) ) {
+			continue;
+		}
+		followable[count++] = list[i];
+	}
+	if ( count <= 0 ) {
+		CG_Printf( "No players to follow\n" );
+		return;
+	}
+	current = -1;
+	if ( dc_specFollowWant >= 0 ) {
+		current = dc_specFollowWant;
+	} else if ( DemoCtrl_SpecFollowing() && cg.snap ) {
+		current = cg.snap->ps.clientNum;
+	}
+	found = -1;
+	for ( i = 0; i < count; i++ ) {
+		if ( followable[i] == current ) {
+			found = i;
+			break;
+		}
+	}
+	if ( found < 0 ) {
+		next = ( dir > 0 ) ? 0 : count - 1;
+	} else {
+		next = found + dir;
+		if ( next < 0 ) {
+			next = count - 1;
+		} else if ( next >= count ) {
+			next = 0;
+		}
+	}
+	trap_SendConsoleCommand( va( "follow %d\n", followable[next] ) );
+	DemoCtrl_SpecNoteFollow( followable[next] );
+}
+
 /*
 Follow is a server command, so the camera mode is applied locally before
 PMF_FOLLOW arrives. Hold that request long enough for the snapshot, then
@@ -1578,6 +1641,63 @@ static int DemoCtrl_SpecPlayersIndex( void ) {
 	return -1;
 }
 
+static void DemoCtrl_SpecPlayerRowRect( int *x, int *y, int *w, int *h ) {
+	int	idx;
+
+	idx = DemoCtrl_SpecPlayersIndex();
+	if ( idx < 0 ) {
+		*x = 0;
+		*y = 0;
+		*w = 0;
+		*h = 0;
+		return;
+	}
+	DemoCtrl_SpecBtnRect( idx, x, y, w, h );
+}
+
+static void DemoCtrl_SpecCycleRect( int side, int *x, int *y, int *w, int *h ) {
+	int	rx, ry, rw, rh;
+
+	DemoCtrl_SpecPlayerRowRect( &rx, &ry, &rw, &rh );
+	*y = ry;
+	*h = rh;
+	*w = SPEC_CYCLE_W;
+	if ( side == 0 ) {
+		*x = rx;
+	} else {
+		*x = rx + rw - SPEC_CYCLE_W;
+	}
+}
+
+static void DemoCtrl_SpecPlayersBtnRect( int *x, int *y, int *w, int *h ) {
+	int	rx, ry, rw, rh;
+
+	DemoCtrl_SpecPlayerRowRect( &rx, &ry, &rw, &rh );
+	*x = rx + SPEC_CYCLE_W + SPEC_CYCLE_GAP;
+	*y = ry;
+	*h = rh;
+	*w = rw - 2 * ( SPEC_CYCLE_W + SPEC_CYCLE_GAP );
+	if ( *w < 1 ) {
+		*w = 1;
+	}
+}
+
+static int DemoCtrl_SpecCycleHitTest( int mx, int my ) {
+	int	side;
+	int	x, y, w, h;
+
+	if ( specDrawer.frac < 0.35f ) {
+		return -1;
+	}
+	for ( side = 0; side < 2; side++ ) {
+		DemoCtrl_SpecCycleRect( side, &x, &y, &w, &h );
+		if ( mx >= x && mx < x + w && my >= y && my < y + h ) {
+			return side;
+		}
+	}
+	return -1;
+}
+
 static void DemoCtrl_SpecMenuGeom( int *x, int *y, int *w, int *bodyH ) {
 	int	bx, by, bw, bh;
 	int	idx;
@@ -1591,7 +1711,7 @@ static void DemoCtrl_SpecMenuGeom( int *x, int *y, int *w, int *bodyH ) {
 		*bodyH = 0;
 		return;
 	}
-	DemoCtrl_SpecBtnRect( idx, &bx, &by, &bw, &bh );
+	DemoCtrl_SpecPlayersBtnRect( &bx, &by, &bw, &bh );
 	*x = bx;
 	*y = by + bh + 2;
 	*w = bw;
@@ -1768,6 +1888,7 @@ static void DemoCtrl_SpecUpdateHover( void ) {
 	int	x, y, w, h;
 
 	dc_specHover = -1;
+	dc_specCycleHover = -1;
 	dc_specDispHover = -1;
 	dc_specEditHover = -1;
 	dc_specBarHover = -1;
@@ -1817,6 +1938,10 @@ static void DemoCtrl_SpecUpdateHover( void ) {
 		}
 	}
 	if ( specDrawer.frac >= 0.35f ) {
+		dc_specCycleHover = DemoCtrl_SpecCycleHitTest( dc_cursorX, dc_cursorY );
+		if ( dc_specCycleHover >= 0 ) {
+			return;
+		}
 		dc_specHover = DemoCtrl_SpecHitTest( dc_cursorX, dc_cursorY );
 		if ( dc_specHover >= 0 ) {
 			return;
@@ -1919,7 +2044,7 @@ static void DemoCtrl_SpecDispBtnRect( int index, int *x, int *y, int *w, int *h 
 	int	bodyX, bodyY, bodyW, bodyH;
 	int	tabX, tabY, tabW, tabH;
 
-	*w = SPEC_BTN_W;
+	*w = SPEC_VIEWS_BTN_W;
 	*h = SPEC_BTN_H;
 	Spec_DispLayout( &bodyX, &bodyY, &bodyW, &bodyH, &tabX, &tabY, &tabW, &tabH );
 	*x = bodyX + 8;
@@ -2071,6 +2196,12 @@ static void DemoCtrl_SpecDrawHoverTip( void ) {
 		Overlay_DrawHoverTip( "Follow this player", x, rowY, w, OVERLAY_SIDE_BTN_H, OVERLAY_TIP_LEFT );
 		return;
 	}
+	if ( dc_specCycleHover == 0 || dc_specCycleHover == 1 ) {
+		DemoCtrl_SpecCycleRect( dc_specCycleHover, &x, &y, &w, &h );
+		Overlay_DrawHoverTip( dc_specCycleHover == 0 ? "Previous player" : "Next player",
+				x, y, w, h, OVERLAY_TIP_LEFT );
+		return;
+	}
 	if ( dc_specBarHover == 0 ) {
 		DemoCtrl_SpecTopRect( 0, &x, &y, &w, &h );
 		Overlay_DrawHoverTip( "^2Open ^7in-game menu", x, y, w, h, OVERLAY_TIP_BELOW );
@@ -2099,7 +2230,11 @@ static void DemoCtrl_SpecDrawHoverTip( void ) {
 	if ( dc_specHover >= 0 ) {
 		n = DemoCtrl_SpecActions( actions, SPEC_BTN_MAX );
 		if ( dc_specHover < n ) {
-			DemoCtrl_SpecBtnRect( dc_specHover, &x, &y, &w, &h );
+			if ( actions[dc_specHover] == SPEC_PLAYERS ) {
+				DemoCtrl_SpecPlayersBtnRect( &x, &y, &w, &h );
+			} else {
+				DemoCtrl_SpecBtnRect( dc_specHover, &x, &y, &w, &h );
+			}
 			Overlay_DrawHoverTip( DemoCtrl_SpecTip( actions[dc_specHover] ), x, y, w, h, OVERLAY_TIP_LEFT );
 		}
 	}
@@ -2117,6 +2252,47 @@ static void DemoCtrl_SpecDrawHoverTip( void ) {
 		Spec_SpawnEditLayout( &sx, &sy, &sw, &sh, &stabX, &stabY, &stabW, &stabH );
 		CG_SpawnEdit_DrawHoverTips( sx, sy, sw, sh );
 	}
+}
+
+static void DemoCtrl_DrawSpecPlayerSelect( qboolean centerHover, vec4_t btnIdle, vec4_t btnHover,
+		vec4_t btnActive, vec4_t border, vec4_t textColor ) {
+	int			side;
+	int			x, y, w, h;
+	int			len;
+	const char	*label;
+	const char	*glyph;
+	float		*fill;
+	qboolean	following;
+
+	for ( side = 0; side < 2; side++ ) {
+		DemoCtrl_SpecCycleRect( side, &x, &y, &w, &h );
+		fill = ( side == dc_specCycleHover ) ? btnHover : btnIdle;
+		CG_FillRect( x, y, w, h, fill );
+		CG_DrawRect( x, y, w, h, 1, border );
+		glyph = ( side == 0 ) ? "<" : ">";
+		len = CG_DrawStrlen( glyph );
+		CG_DrawStringExt( x + ( w - len * OVERLAY_SIDE_CHAR_W ) / 2,
+				y + ( h - OVERLAY_SIDE_CHAR_H ) / 2,
+				glyph, textColor, qtrue, qtrue,
+				OVERLAY_SIDE_CHAR_W, OVERLAY_SIDE_CHAR_H, 0 );
+	}
+	DemoCtrl_SpecPlayersBtnRect( &x, &y, &w, &h );
+	following = DemoCtrl_SpecFollowing();
+	if ( DemoCtrl_SpecActionOn( SPEC_PLAYERS ) ) {
+		fill = btnActive;
+	} else if ( centerHover ) {
+		fill = btnHover;
+	} else {
+		fill = btnIdle;
+	}
+	CG_FillRect( x, y, w, h, fill );
+	CG_DrawRect( x, y, w, h, 1, border );
+	label = DemoCtrl_SpecLabel( SPEC_PLAYERS );
+	len = CG_DrawStrlen( label );
+	CG_DrawStringExt( x + ( w - len * OVERLAY_SIDE_CHAR_W ) / 2,
+			y + ( h - OVERLAY_SIDE_CHAR_H ) / 2,
+			label, textColor, following ? qfalse : qtrue, qtrue,
+			OVERLAY_SIDE_CHAR_W, OVERLAY_SIDE_CHAR_H, 0 );
 }
 
 static void DemoCtrl_DrawSpec( void ) {
@@ -2260,6 +2436,15 @@ static void DemoCtrl_DrawSpec( void ) {
 				OVERLAY_SIDE_CHAR_W, OVERLAY_SIDE_CHAR_H, 0 );
 
 		for ( i = 0; i < n; i++ ) {
+			if ( actions[i] == SPEC_PLAYERS ) {
+				DemoCtrl_SpecBtnRect( i, &x, &y, &w, &h );
+				if ( x + w < bodyX || x > bodyX + bodyW ) {
+					continue;
+				}
+				DemoCtrl_DrawSpecPlayerSelect( ( i == dc_specHover ) ? qtrue : qfalse,
+						btnIdle, btnHover, btnActive, border, textColor );
+				continue;
+			}
 			DemoCtrl_SpecBtnRect( i, &x, &y, &w, &h );
 			if ( x + w < bodyX || x > bodyX + bodyW ) {
 				continue;
@@ -2629,6 +2814,10 @@ static qboolean DemoCtrl_SpecKey( int key, qboolean down ) {
 		hit = -1;
 		if ( specDrawer.frac >= 0.35f ) {
 			hit = DemoCtrl_SpecHitTest( dc_cursorX, dc_cursorY );
+		}
+		if ( dc_specCycleHover == 0 || dc_specCycleHover == 1 ) {
+			DemoCtrl_SpecCycleFollow( ( dc_specCycleHover == 0 ) ? -1 : 1 );
+			return qtrue;
 		}
 		if ( hit >= 0 && hit < n && actions[hit] == SPEC_PLAYERS ) {
 			if ( dc_specMenuOpen ) {
