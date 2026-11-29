@@ -281,7 +281,7 @@ Client-side variables registered by the **cgame** module (`cg_*`, plus related n
 | `cg_rgSound` | RatMod | `2` | integer >= 0 (typical) | Alternate railgun fire sound pack. Currently unused. |
 | `cg_runpitch` | Vanilla | `0.002` | float | How much the view pitches while running. |
 | `cg_runroll` | Vanilla | `0.005` | float | How much the view rolls while running. |
-| `cg_scorePlums` | Vanilla | `1` | 0 or 1 | When `1`, shows a floating score popup when you earn points. |
+| `cg_scorePlums` | Vanilla | `1` | 0, 1, or 2 | When non-zero, shows a floating score popup when you earn points. Damage numbers: `1` stacks hits in a short window, `2` shows one number per hit. `0` hides both. |
 | `cg_sensScaleWithFOV` | RatMod | `0` | 0 or 1 | When `1`, scales mouse sensitivity while zoomed to match your zoomed FOV. |
 | `cg_shadows` | Vanilla | `1` | 0 or 1 | When `1`, draws a simple blob shadow under players. |
 | `cg_showmiss` | Vanilla | `0` | 0 or 1 | When `1`, prints a console message when predicted events disagree with the server. |

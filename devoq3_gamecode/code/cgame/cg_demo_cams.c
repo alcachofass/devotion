@@ -966,6 +966,7 @@ static qboolean DemoCam_ActionTarget( vec3_t lookAt, vec3_t framed[MAX_CLIENTS],
 	qboolean	pairLive;
 
 	*nframed = 0;
+	VectorClear( lookAt );
 	n = DemoCam_CollectPlayers( origins, ids );
 	rec = CG_DemoControls_SubjectClient();
 	now = trap_Milliseconds();
@@ -1124,11 +1125,17 @@ static void DemoCam_PlayerScores( qboolean haveRec, const vec3_t recOrg, float *
 
 	*firstScore = 0.0f;
 	*thirdScore = 0.0f;
-	if ( !cg.snap ) {
+	/*
+	 * First and third person are the subject's eyes. A free spectator has
+	 * no subject: their playerstate origin is the spawn they were dropped
+	 * at (info_player_intermission, or a deathmatch spawn). That pose is
+	 * not a shot, so it must not outrank a placed camera.
+	 */
+	if ( !cg.snap || !haveRec ) {
 		return;
 	}
 	*firstScore = DEMOCAM_PLAYER_BASE;
-	if ( !haveRec || !DemoCam_PlayerViewAngles( CG_DemoControls_SubjectClient(), ang ) ) {
+	if ( !DemoCam_PlayerViewAngles( CG_DemoControls_SubjectClient(), ang ) ) {
 		return;
 	}
 	range = DEMOCAM_CHASE_DIST;
@@ -1143,6 +1150,79 @@ static void DemoCam_PlayerScores( qboolean haveRec, const vec3_t recOrg, float *
 	} else {
 		*thirdScore = DEMOCAM_PLAYER_BASE * 0.35f * clear;
 	}
+}
+
+static qboolean DemoCam_KeepCurrentWorld( int *idx, int *kind, float *railT, vec3_t railOrg ) {
+	if ( !dcamHasShot || DemoCam_IsPlayerKind( dcamKind ) ) {
+		return qfalse;
+	}
+	if ( dcamKind == DEMOCAM_KIND_RAIL && DemoCam_RailUsable( dcamCur ) ) {
+		*idx = dcamCur;
+		*kind = DEMOCAM_KIND_RAIL;
+		*railT = dcamRailT;
+		DemoCam_RailAt( &drails[dcamCur], dcamRailT, railOrg );
+		return qtrue;
+	}
+	if ( dcamKind == DEMOCAM_KIND_STILL && dcamCur >= 0 && dcamCur < dcamCount ) {
+		*idx = dcamCur;
+		*kind = DEMOCAM_KIND_STILL;
+		return qtrue;
+	}
+	return qfalse;
+}
+
+static qboolean DemoCam_PickNearestWorld( const vec3_t lookAt, int *idx, int *kind,
+		float *railT, vec3_t railOrg ) {
+	float	bestDist;
+	float	dist;
+	float	acc;
+	int		best;
+	int		i;
+	int		r;
+	int		p;
+
+	best = -1;
+	bestDist = 999999.0f;
+	for ( i = 0; i < dcamCount; i++ ) {
+		dist = Distance( dcams[i].origin, lookAt );
+		if ( dist < bestDist ) {
+			bestDist = dist;
+			best = i;
+		}
+	}
+	if ( best >= 0 ) {
+		*idx = best;
+		*kind = DEMOCAM_KIND_STILL;
+		return qtrue;
+	}
+
+	best = -1;
+	bestDist = 999999.0f;
+	acc = 0.0f;
+	for ( r = 0; r < drailCount; r++ ) {
+		if ( !DemoCam_RailUsable( r ) ) {
+			continue;
+		}
+		acc = 0.0f;
+		for ( p = 0; p < drails[r].n; p++ ) {
+			dist = Distance( drails[r].pts[p], lookAt );
+			if ( dist < bestDist ) {
+				bestDist = dist;
+				best = r;
+				*railT = acc;
+			}
+			if ( p + 1 < drails[r].n ) {
+				acc += Distance( drails[r].pts[p], drails[r].pts[p + 1] );
+			}
+		}
+	}
+	if ( best < 0 ) {
+		return qfalse;
+	}
+	*idx = best;
+	*kind = DEMOCAM_KIND_RAIL;
+	DemoCam_RailAt( &drails[best], *railT, railOrg );
+	return qtrue;
 }
 
 static qboolean DemoCam_PickShot( const vec3_t lookAt, vec3_t framed[MAX_CLIENTS], int nframed,
@@ -1218,7 +1298,15 @@ static qboolean DemoCam_PickShot( const vec3_t lookAt, vec3_t framed[MAX_CLIENTS
 		*kind = DEMOCAM_KIND_FIRST;
 		return qtrue;
 	}
-	return qfalse;
+	/*
+	 * Nothing placed can see the action, and there is nobody to stand on.
+	 * Hold the current world camera, or the nearest one, instead of the
+	 * spectator spawn.
+	 */
+	if ( DemoCam_KeepCurrentWorld( idx, kind, railT, railOrg ) ) {
+		return qtrue;
+	}
+	return DemoCam_PickNearestWorld( lookAt, idx, kind, railT, railOrg );
 }
 
 static float DemoCam_AngleBetween( const vec3_t a, const vec3_t b ) {
@@ -2395,7 +2483,8 @@ void CG_DemoCams_DirectorFrame( void ) {
 		}
 		if ( DemoCam_IsPlayerKind( dcamKind ) ) {
 			if ( !DemoCam_IsPlayerKind( bestKind ) ) {
-				if ( now >= dcamStickMs ) {
+				/* Spawn eyes are not a shot; leave them as soon as a world camera exists. */
+				if ( !haveRec || now >= dcamStickMs ) {
 					takeShot = qtrue;
 				}
 			} else if ( now >= dcamStickMs ) {
@@ -2436,6 +2525,12 @@ void CG_DemoCams_DirectorFrame( void ) {
 		if ( playerSwap ) {
 			DemoCam_ApplyShot( best, bestKind, wantRailT, chaseOrg, recVel, railOrg );
 			dcamStickMs = now + DEMOCAM_STICK_MSEC / 2;
+		} else if ( takeShot && !haveRec && DemoCam_IsPlayerKind( dcamKind ) ) {
+			DemoCam_ApplyShot( best, bestKind, wantRailT, chaseOrg, recVel, railOrg );
+			dcamViewValid = qfalse;
+			dcamStickMs = now + DEMOCAM_STICK_MSEC;
+			dcamCutStartMs = 0;
+			dcamPendingShot = qfalse;
 		} else if ( takeShot ) {
 			DemoCam_BeginCut( best, bestKind, now );
 			inCut = qtrue;

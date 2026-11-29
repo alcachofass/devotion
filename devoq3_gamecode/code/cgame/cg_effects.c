@@ -505,16 +505,17 @@ void CG_InvulnerabilityImpact( vec3_t org, vec3_t angles ) {
 			return;
 		}
 
-		if ( CG_AccumDamagePlum( org, damage ) ) {
+		/* cg_scorePlums 2 is one number per hit. 1 stacks into a live plum. */
+		if ( cg_scorePlum.integer != 2 && CG_AccumDamagePlum( org, damage ) ) {
 			VectorCopy( org, lastPos );
 			return;
 		}
 
 		le = CG_AllocLocalEntity();
-		le->leFlags = 0;
+		le->leFlags = ( cg_scorePlum.integer == 2 ) ? LEF_DAMAGEPLUM_CLASSIC : 0;
 		le->leType = LE_DAMAGEPLUM;
 		le->startTime = cg.time;
-		le->endTime = cg.time + DAMAGE_PLUM_TIME;
+		le->endTime = cg.time + ( ( le->leFlags & LEF_DAMAGEPLUM_CLASSIC ) ? DAMAGE_PLUM_CLASSIC_TIME : DAMAGE_PLUM_TIME );
 		le->lifeRate = 1.0 / ( le->endTime - le->startTime );
 
 		

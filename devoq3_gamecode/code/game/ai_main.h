@@ -400,10 +400,19 @@ typedef struct bot_state_s
 	float		aimh_prev_aimtarget_time;
 	float		aimh_aimtarget_sample_time;
 	qboolean	aimh_prev_aimtarget_valid;
-	float		aimh_recal_lead_scale;	/* MG/LG hit-feedback lead trim (1.0 = nominal) */
+	float		aimh_recal_lead_scale;	/* LG hit-feedback lead trim (1.0 = nominal; MG frozen) */
 	float		aimh_recal_next_time;	/* next observe/adjust window */
 	float		aimh_recal_fire_since;	/* when current suppressive burst started */
 	int			aimh_recal_last_hits;	/* PERS_HITS latch at last recal window */
+	vec3_t		aimh_mg_lag_point;	/* machinegun: one-pole lagged pursuit point */
+	float		aimh_mg_lag_time;
+	qboolean	aimh_mg_lag_valid;
+	float		aimh_mg_vel_hold_until;	/* keep prior track vel across a strafe flip */
+	float		aimh_mg_focus;		/* 1 = on the live point, 0 = full pursuit lag */
+	float		aimh_mg_focus_goal;
+	float		aimh_mg_focus_tau;	/* ease speed of the current focus phase */
+	float		aimh_mg_focus_next;	/* when to start the next focus phase */
+	qboolean	aimh_mg_focus_high;
 	float		aimh_noise_sign[2];		/* persistent noise direction per axis (±1) */
 	/* ---- end BOT AIM HARNESS ---- */
 

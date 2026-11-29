@@ -358,7 +358,8 @@ typedef enum {
 	LEF_SOUND2			 = 0x0008,			// sound 2 for kamikaze
 	LEF_FADE_RGB			 = 0x0010,			// fade all channels, not just alpha
 	LEF_MOVE_OLDORIGIN		 = 0x0020,			// move oldorigin as well 
-	LEF_PINGLOC_HUD			 = 0x0040			// draw a HUD direction marker for this location ping
+	LEF_PINGLOC_HUD			 = 0x0040,			// draw a HUD direction marker for this location ping
+	LEF_DAMAGEPLUM_CLASSIC		 = 0x0080			// one number per hit, no stacking window
 } leFlag_t;
 
 typedef enum {
@@ -1909,6 +1910,10 @@ qboolean CG_SpecControls_DynamicCamActive( void );
 qboolean CG_SpecControls_FollowSubjectHudActive( void );
 qboolean CG_SpecControls_MouseEvent( int dx, int dy );
 qboolean CG_SpecControls_KeyEvent( int key, qboolean down );
+void CG_SpecHud_UserToggle( void );
+void CG_SpecHud_CamHold( void );
+void CG_SpecHud_CamRelease( void );
+void CG_SpecHud_ReleaseHeld( void );
 qboolean CG_DemoControls_IsSeeking( void );
 qboolean CG_DemoControls_IsPaused( void );
 void CG_DemoControls_PrepareSeekDraw( void );
@@ -2427,6 +2432,7 @@ void CG_FreeLocalEntityById(int id);
 /* Stack hits this long after the previous one. Covers a machinegun burst
    with several missed shots (100ms cadence) without joining a new attack. */
 #define DAMAGE_PLUM_TIME		2000
+#define DAMAGE_PLUM_CLASSIC_TIME	1000
 #define DAMAGE_PLUM_MERGE_MS		800
 #define DAMAGE_PLUM_MERGE_DIST		160.0f
 /* Rise waits out the stacking window, so a merged hit has not moved up yet. */

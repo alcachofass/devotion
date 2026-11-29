@@ -14,11 +14,15 @@ Shared cursor, catcher, and drawer animation are in cg_overlay.c.
 #define SPEC_DISP_COUNT			7
 #define SPEC_SHOT_HIDE_FRAMES	8
 #define SPEC_BTN_W				88
+#define SPEC_CYCLE_W			14
+#define SPEC_CYCLE_GAP			2
+#define SPEC_VIEWS_BTN_W		( SPEC_BTN_W + 2 * ( SPEC_CYCLE_W + SPEC_CYCLE_GAP ) )
 #define SPEC_LEFT_BTN_W			114
 #define SPEC_BTN_H				18
 #define SPEC_BTN_GAP			4
 #define SPEC_SUB_H				10
 #define SPEC_MENU_REFRESH_MSEC	1000
+#define SPEC_FOLLOW_WAIT_MSEC	1000
 #define SPEC_LEFT_TAB_GAP		4
 
 typedef enum {
@@ -54,6 +58,7 @@ static qboolean			dc_specAttackDown;
 static qboolean			dc_specAttackLatch;
 static qboolean			dc_specHintShown;
 static int				dc_specHover = -1;
+static int				dc_specCycleHover = -1;
 static qboolean			dc_specMenuOpen;
 static float			dc_specMenuFrac;
 static float			dc_specMenuFrom;
@@ -63,16 +68,126 @@ static int				dc_specMenuHover = -1;
 static int				dc_specMenuList[MAX_CLIENTS];
 static int				dc_specMenuCount;
 static int				dc_specMenuRefreshMs;
+static int				dc_specLastFollow = -1;
+static int				dc_specFollowWant = -1;
+static int				dc_specFollowWantMs;
+static int				dc_specFollowStep;
 static char				dc_specPlayersBtnLabel[MAX_NAME_LENGTH + 8];
 static int				dc_specBarHover = -1;
 static qboolean			dc_specDrawerReady;
 static int				dc_specShotHide;
 static int				dc_specDispHover = -1;
 static int				dc_specEditHover = -1;
-static int				dc_specHudDraw2D;
-static int				dc_specHudDrawGun;
-static qboolean			dc_specHudSaved;
 static int				dc_specTimersSaved;
+
+/*
+Spectator and replay camera modes hide cg_draw2D / cg_drawGun, then put the
+previous values back on the way out. Those values used to live in VM statics.
+map_restart wipes the VM (and often does so before the spectator session can
+shut down), while the cvars stay at 0, so a queued player spawns with no HUD.
+The hold is stored in cvars at the moment of hiding. CG_Init and leaving
+spectator both release it.
+*/
+#define SPEC_HUD_USER_CVAR	"cg_specHudUser"
+#define SPEC_HUD_CAM_CVAR	"cg_specHudCam"
+
+static qboolean SpecHud_ParseHold( const char *cvar, int *draw2D, int *drawGun ) {
+	char	buf[64];
+	char	*space;
+
+	trap_Cvar_VariableStringBuffer( cvar, buf, sizeof( buf ) );
+	if ( !buf[0] ) {
+		return qfalse;
+	}
+	space = strchr( buf, ' ' );
+	if ( !space || !space[1] ) {
+		trap_Cvar_Set( cvar, "" );
+		return qfalse;
+	}
+	*space = '\0';
+	*draw2D = atoi( buf );
+	*drawGun = atoi( space + 1 );
+	return qtrue;
+}
+
+static void SpecHud_WriteHold( const char *cvar, int draw2D, int drawGun ) {
+	trap_Cvar_Set( cvar, va( "%d %d", draw2D, drawGun ) );
+}
+
+static void SpecHud_RestorePair( int draw2D, int drawGun, qboolean forceDraw2D ) {
+	if ( draw2D || forceDraw2D ) {
+		CG_Cvar_SetAndUpdate( "cg_draw2D", va( "%d", draw2D ? draw2D : 1 ) );
+	}
+	if ( drawGun ) {
+		CG_Cvar_SetAndUpdate( "cg_drawGun", va( "%d", drawGun ) );
+	}
+}
+
+void CG_SpecHud_UserToggle( void ) {
+	int	draw2D;
+	int	drawGun;
+
+	if ( cg_draw2D.integer || cg_drawGun.integer ) {
+		if ( !SpecHud_ParseHold( SPEC_HUD_USER_CVAR, &draw2D, &drawGun ) ) {
+			SpecHud_WriteHold( SPEC_HUD_USER_CVAR, cg_draw2D.integer, cg_drawGun.integer );
+		}
+		if ( cg_draw2D.integer ) {
+			CG_Cvar_SetAndUpdate( "cg_draw2D", "0" );
+		}
+		if ( cg_drawGun.integer ) {
+			CG_Cvar_SetAndUpdate( "cg_drawGun", "0" );
+		}
+		return;
+	}
+	if ( SpecHud_ParseHold( SPEC_HUD_USER_CVAR, &draw2D, &drawGun ) ) {
+		trap_Cvar_Set( SPEC_HUD_USER_CVAR, "" );
+		SpecHud_RestorePair( draw2D, drawGun, qtrue );
+		return;
+	}
+	CG_Cvar_SetAndUpdate( "cg_draw2D", "1" );
+	CG_Cvar_SetAndUpdate( "cg_drawGun", "1" );
+}
+
+void CG_SpecHud_CamHold( void ) {
+	int	draw2D;
+	int	drawGun;
+
+	if ( SpecHud_ParseHold( SPEC_HUD_CAM_CVAR, &draw2D, &drawGun ) ) {
+		return;
+	}
+	SpecHud_WriteHold( SPEC_HUD_CAM_CVAR, cg_draw2D.integer, cg_drawGun.integer );
+	if ( cg_draw2D.integer ) {
+		CG_Cvar_SetAndUpdate( "cg_draw2D", "0" );
+	}
+	if ( cg_drawGun.integer ) {
+		CG_Cvar_SetAndUpdate( "cg_drawGun", "0" );
+	}
+}
+
+void CG_SpecHud_CamRelease( void ) {
+	int	draw2D;
+	int	drawGun;
+
+	if ( !SpecHud_ParseHold( SPEC_HUD_CAM_CVAR, &draw2D, &drawGun ) ) {
+		return;
+	}
+	trap_Cvar_Set( SPEC_HUD_CAM_CVAR, "" );
+	SpecHud_RestorePair( draw2D, drawGun, qfalse );
+}
+
+void CG_SpecHud_ReleaseHeld( void ) {
+	int	draw2D;
+	int	drawGun;
+
+	/* Camera hold first, then the explicit HUD toggle, so a toggle that
+	   happened while a camera mode had already hidden the HUD wins. */
+	CG_SpecHud_CamRelease();
+	if ( !SpecHud_ParseHold( SPEC_HUD_USER_CVAR, &draw2D, &drawGun ) ) {
+		return;
+	}
+	trap_Cvar_Set( SPEC_HUD_USER_CVAR, "" );
+	SpecHud_RestorePair( draw2D, drawGun, qtrue );
+}
 
 static int DemoCtrl_SpecActions( int *actions, int max );
 static int DemoCtrl_SpecRowShift( int action );
@@ -170,7 +285,7 @@ static void Spec_DrawerLayout( int *bodyX, int *bodyY, int *bodyW, int *bodyH,
 				+ ( SPEC_BTN_H + SPEC_BTN_GAP ) + 6;
 	}
 	frac = specDrawer.frac;
-	*bodyW = SPEC_BTN_W + 16;
+	*bodyW = SPEC_VIEWS_BTN_W + 16;
 	*bodyY = OVERLAY_SIDE_Y - 4;
 	*tabW = OVERLAY_TAB_W;
 	*tabX = SCREEN_WIDTH - OVERLAY_TAB_W;
@@ -610,6 +725,7 @@ static void DemoCtrl_SpecEndSession( void ) {
 	dc_specOrbitLook = qfalse;
 	DemoCtrl_SpecCamClear();
 	dc_specHover = -1;
+	dc_specCycleHover = -1;
 	dc_specBarHover = -1;
 	dc_specMenuOpen = qfalse;
 	dc_specMenuFrac = 0.0f;
@@ -619,6 +735,9 @@ static void DemoCtrl_SpecEndSession( void ) {
 	dc_specMenuHover = -1;
 	dc_specMenuCount = 0;
 	dc_specMenuRefreshMs = 0;
+	dc_specFollowWant = -1;
+	dc_specFollowWantMs = 0;
+	dc_specFollowStep = 0;
 	dc_specAttackDown = qfalse;
 	dc_specAttackLatch = qfalse;
 	dc_specDrawerReady = qfalse;
@@ -639,6 +758,7 @@ static void DemoCtrl_SpecEndSession( void ) {
 	CG_SpawnEdit_SetSidebarOpen( qfalse );
 	CG_DemoCams_SetShow( qfalse );
 	Overlay_ReleaseCatcher();
+	CG_SpecHud_ReleaseHeld();
 }
 
 static qboolean DemoCtrl_SpecFollowing( void ) {
@@ -931,9 +1051,22 @@ static void DemoCtrl_SpecCamClear( void ) {
 	CG_Orbit_Clear();
 }
 
+static void DemoCtrl_SpecFollowCancel( void ) {
+	if ( dc_specFollowWant >= 0 && !DemoCtrl_SpecFollowing() ) {
+		trap_SendConsoleCommand( "follow\n" );
+	}
+	dc_specFollowWant = -1;
+	dc_specFollowWantMs = 0;
+	dc_specFollowStep = 0;
+}
+
+static qboolean DemoCtrl_SpecBeginFollow( void );
+static void DemoCtrl_SpecPlayersBtnRect( int *x, int *y, int *w, int *h );
+
 static void DemoCtrl_SpecActivate( int action ) {
 	switch ( action ) {
 	case SPEC_FREE:
+		DemoCtrl_SpecFollowCancel();
 		dc_specRig = qfalse;
 		dc_specOrbitLook = qfalse;
 		DemoCtrl_SpecCamClear();
@@ -949,6 +1082,9 @@ static void DemoCtrl_SpecActivate( int action ) {
 		if ( !dc_specRig && !CG_Orbit_Active() && !CG_Orbit_ChaseActive() && DemoCtrl_SpecFollowing() ) {
 			break;
 		}
+		if ( !DemoCtrl_SpecFollowing() && !DemoCtrl_SpecBeginFollow() ) {
+			break;
+		}
 		dc_specRig = qfalse;
 		dc_specOrbitLook = qfalse;
 		DemoCtrl_SpecCamClear();
@@ -957,17 +1093,19 @@ static void DemoCtrl_SpecActivate( int action ) {
 		if ( !dc_specRig && !CG_Orbit_Active() && CG_Orbit_ChaseActive() && DemoCtrl_SpecFollowing() ) {
 			break;
 		}
+		if ( !DemoCtrl_SpecFollowing() && !DemoCtrl_SpecBeginFollow() ) {
+			break;
+		}
 		dc_specRig = qfalse;
 		dc_specOrbitLook = qfalse;
 		CG_Orbit_Set( qfalse );
 		CG_Orbit_Chase_Set( qtrue );
 		break;
 	case SPEC_ORBIT:
-		if ( !DemoCtrl_SpecFollowing() ) {
-			CG_Printf( "Follow a player to use the orbit camera\n" );
+		if ( CG_Orbit_Active() && dc_specOrbitLook && DemoCtrl_SpecFollowing() ) {
 			break;
 		}
-		if ( CG_Orbit_Active() && dc_specOrbitLook ) {
+		if ( !DemoCtrl_SpecFollowing() && !DemoCtrl_SpecBeginFollow() ) {
 			break;
 		}
 		dc_specRig = qfalse;
@@ -988,6 +1126,7 @@ static void DemoCtrl_SpecActivate( int action ) {
 			CG_Printf( "No dynamic cameras defined for this map\n" );
 			break;
 		}
+		DemoCtrl_SpecFollowCancel();
 		dc_specOrbitLook = qfalse;
 		DemoCtrl_SpecCamClear();
 		dc_specRig = qtrue;
@@ -995,6 +1134,7 @@ static void DemoCtrl_SpecActivate( int action ) {
 		Overlay_Wake();
 		break;
 	case SPEC_QUEUE:
+		DemoCtrl_SpecFollowCancel();
 		DemoCtrl_SpecCamClear();
 		if ( cg.spectatorGroup == SPECTATORGROUP_QUEUED ) {
 			trap_SendConsoleCommand( "team spectator\n" );
@@ -1003,6 +1143,7 @@ static void DemoCtrl_SpecActivate( int action ) {
 		}
 		break;
 	case SPEC_RED:
+		DemoCtrl_SpecFollowCancel();
 		DemoCtrl_SpecCamClear();
 		if ( cg.spectatorGroup == SPECTATORGROUP_QUEUED_RED ) {
 			trap_SendConsoleCommand( "team spectator\n" );
@@ -1011,6 +1152,7 @@ static void DemoCtrl_SpecActivate( int action ) {
 		}
 		break;
 	case SPEC_BLUE:
+		DemoCtrl_SpecFollowCancel();
 		DemoCtrl_SpecCamClear();
 		if ( cg.spectatorGroup == SPECTATORGROUP_QUEUED_BLUE ) {
 			trap_SendConsoleCommand( "team spectator\n" );
@@ -1104,9 +1246,9 @@ static void DemoCtrl_SpecBtnRectBase( int index, int *x, int *y, int *w, int *h 
 	int	n;
 	int	shift;
 
-	*w = SPEC_BTN_W;
+	*w = SPEC_VIEWS_BTN_W;
 	*h = SPEC_BTN_H;
-	*x = SCREEN_WIDTH - OVERLAY_SIDE_MARGIN - SPEC_BTN_W;
+	*x = SCREEN_WIDTH - OVERLAY_SIDE_MARGIN - SPEC_VIEWS_BTN_W;
 	n = DemoCtrl_SpecActions( actions, SPEC_BTN_MAX );
 	shift = 0;
 	if ( index >= 0 && index < n ) {
@@ -1124,7 +1266,7 @@ static void DemoCtrl_SpecBtnRect( int index, int *x, int *y, int *w, int *h ) {
 	DemoCtrl_SpecBtnRectBase( index, x, y, w, h );
 	Spec_DrawerLayout( &bodyX, &bodyY, &bodyW, &bodyH,
 			&tabX, &tabY, &tabW, &tabH );
-	baseBodyX = SCREEN_WIDTH - OVERLAY_SIDE_MARGIN - SPEC_BTN_W - 8;
+	baseBodyX = SCREEN_WIDTH - OVERLAY_SIDE_MARGIN - SPEC_VIEWS_BTN_W - 8;
 	*x += bodyX - baseBodyX;
 }
 
@@ -1160,7 +1302,11 @@ static int DemoCtrl_SpecHitTest( int mx, int my ) {
 
 	n = DemoCtrl_SpecActions( actions, SPEC_BTN_MAX );
 	for ( i = 0; i < n; i++ ) {
-		DemoCtrl_SpecBtnRect( i, &x, &y, &w, &h );
+		if ( actions[i] == SPEC_PLAYERS ) {
+			DemoCtrl_SpecPlayersBtnRect( &x, &y, &w, &h );
+		} else {
+			DemoCtrl_SpecBtnRect( i, &x, &y, &w, &h );
+		}
 		if ( mx >= x && mx < x + w && my >= y && my < y + h ) {
 			return i;
 		}
@@ -1244,6 +1390,160 @@ static int DemoCtrl_SpecCollect( int *out, int max ) {
 		DemoCtrl_SpecSortList( out, n );
 	}
 	return n;
+}
+
+static qboolean DemoCtrl_SpecClientFollowable( int clientNum ) {
+	if ( clientNum < 0 || clientNum >= MAX_CLIENTS || clientNum == cg.clientNum ) {
+		return qfalse;
+	}
+	if ( !Overlay_ClientConnected( clientNum ) ) {
+		return qfalse;
+	}
+	if ( cgs.clientinfo[clientNum].team == TEAM_SPECTATOR ) {
+		return qfalse;
+	}
+	if ( CG_SpecMenuClientEliminated( clientNum ) ) {
+		return qfalse;
+	}
+	return qtrue;
+}
+
+static int DemoCtrl_SpecPickFollow( void ) {
+	int	list[MAX_CLIENTS];
+	int	n;
+	int	i;
+
+	if ( DemoCtrl_SpecClientFollowable( dc_specLastFollow ) ) {
+		return dc_specLastFollow;
+	}
+	n = DemoCtrl_SpecCollect( list, MAX_CLIENTS );
+	for ( i = 0; i < n; i++ ) {
+		if ( DemoCtrl_SpecClientFollowable( list[i] ) ) {
+			return list[i];
+		}
+	}
+	return -1;
+}
+
+static void DemoCtrl_SpecNoteFollow( int clientNum ) {
+	int	now;
+
+	dc_specLastFollow = clientNum;
+	dc_specFollowWant = clientNum;
+	dc_specFollowStep = 0;
+	now = trap_Milliseconds();
+	dc_specFollowWantMs = now ? now : 1;
+}
+
+static qboolean DemoCtrl_SpecBeginFollow( void ) {
+	int	client;
+
+	if ( DemoCtrl_SpecFollowing() ) {
+		return qtrue;
+	}
+	client = DemoCtrl_SpecPickFollow();
+	if ( client < 0 ) {
+		CG_Printf( "No players to follow\n" );
+		return qfalse;
+	}
+	trap_SendConsoleCommand( va( "follow %d\n", client ) );
+	DemoCtrl_SpecNoteFollow( client );
+	return qtrue;
+}
+
+static void DemoCtrl_SpecCycleFollow( int dir ) {
+	int	list[MAX_CLIENTS];
+	int	followable[MAX_CLIENTS];
+	int	n;
+	int	count;
+	int	i;
+	int	current;
+	int	found;
+	int	next;
+
+	if ( dir != -1 && dir != 1 ) {
+		dir = 1;
+	}
+	DemoCtrl_SpecRequestScores();
+	n = DemoCtrl_SpecCollect( list, MAX_CLIENTS );
+	count = 0;
+	for ( i = 0; i < n; i++ ) {
+		if ( !DemoCtrl_SpecClientFollowable( list[i] ) ) {
+			continue;
+		}
+		followable[count++] = list[i];
+	}
+	if ( count <= 0 ) {
+		CG_Printf( "No players to follow\n" );
+		return;
+	}
+	current = -1;
+	if ( dc_specFollowWant >= 0 ) {
+		current = dc_specFollowWant;
+	} else if ( DemoCtrl_SpecFollowing() && cg.snap ) {
+		current = cg.snap->ps.clientNum;
+	}
+	found = -1;
+	for ( i = 0; i < count; i++ ) {
+		if ( followable[i] == current ) {
+			found = i;
+			break;
+		}
+	}
+	if ( found < 0 ) {
+		next = ( dir > 0 ) ? 0 : count - 1;
+	} else {
+		next = found + dir;
+		if ( next < 0 ) {
+			next = count - 1;
+		} else if ( next >= count ) {
+			next = 0;
+		}
+	}
+	trap_SendConsoleCommand( va( "follow %d\n", followable[next] ) );
+	DemoCtrl_SpecNoteFollow( followable[next] );
+}
+
+/*
+Follow is a server command, so the camera mode is applied locally before
+PMF_FOLLOW arrives. Hold that request long enough for the snapshot, then
+ask the server to pick any legal player if the first choice was rejected.
+*/
+static void DemoCtrl_SpecFollowTick( qboolean following ) {
+	int	now;
+	int	elapsed;
+	int	clientNum;
+
+	if ( following ) {
+		if ( cg.snap ) {
+			clientNum = cg.snap->ps.clientNum;
+			if ( clientNum >= 0 && clientNum < MAX_CLIENTS && clientNum != cg.clientNum ) {
+				dc_specLastFollow = clientNum;
+			}
+		}
+		dc_specFollowWant = -1;
+		dc_specFollowWantMs = 0;
+		dc_specFollowStep = 0;
+		return;
+	}
+	if ( dc_specFollowWant < 0 ) {
+		return;
+	}
+	now = trap_Milliseconds();
+	elapsed = now - dc_specFollowWantMs;
+	if ( elapsed < SPEC_FOLLOW_WAIT_MSEC ) {
+		return;
+	}
+	if ( !dc_specFollowStep ) {
+		dc_specFollowStep = 1;
+		dc_specFollowWantMs = now ? now : 1;
+		trap_SendConsoleCommand( "follownext\n" );
+		return;
+	}
+	DemoCtrl_SpecFollowCancel();
+	dc_specOrbitLook = qfalse;
+	DemoCtrl_SpecCamClear();
+	CG_Printf( "No players to follow\n" );
 }
 
 static void DemoCtrl_SpecMenuClose( void ) {
@@ -1341,6 +1641,63 @@ static int DemoCtrl_SpecPlayersIndex( void ) {
 	return -1;
 }
 
+static void DemoCtrl_SpecPlayerRowRect( int *x, int *y, int *w, int *h ) {
+	int	idx;
+
+	idx = DemoCtrl_SpecPlayersIndex();
+	if ( idx < 0 ) {
+		*x = 0;
+		*y = 0;
+		*w = 0;
+		*h = 0;
+		return;
+	}
+	DemoCtrl_SpecBtnRect( idx, x, y, w, h );
+}
+
+static void DemoCtrl_SpecCycleRect( int side, int *x, int *y, int *w, int *h ) {
+	int	rx, ry, rw, rh;
+
+	DemoCtrl_SpecPlayerRowRect( &rx, &ry, &rw, &rh );
+	*y = ry;
+	*h = rh;
+	*w = SPEC_CYCLE_W;
+	if ( side == 0 ) {
+		*x = rx;
+	} else {
+		*x = rx + rw - SPEC_CYCLE_W;
+	}
+}
+
+static void DemoCtrl_SpecPlayersBtnRect( int *x, int *y, int *w, int *h ) {
+	int	rx, ry, rw, rh;
+
+	DemoCtrl_SpecPlayerRowRect( &rx, &ry, &rw, &rh );
+	*x = rx + SPEC_CYCLE_W + SPEC_CYCLE_GAP;
+	*y = ry;
+	*h = rh;
+	*w = rw - 2 * ( SPEC_CYCLE_W + SPEC_CYCLE_GAP );
+	if ( *w < 1 ) {
+		*w = 1;
+	}
+}
+
+static int DemoCtrl_SpecCycleHitTest( int mx, int my ) {
+	int	side;
+	int	x, y, w, h;
+
+	if ( specDrawer.frac < 0.35f ) {
+		return -1;
+	}
+	for ( side = 0; side < 2; side++ ) {
+		DemoCtrl_SpecCycleRect( side, &x, &y, &w, &h );
+		if ( mx >= x && mx < x + w && my >= y && my < y + h ) {
+			return side;
+		}
+	}
+	return -1;
+}
+
 static void DemoCtrl_SpecMenuGeom( int *x, int *y, int *w, int *bodyH ) {
 	int	bx, by, bw, bh;
 	int	idx;
@@ -1354,7 +1711,7 @@ static void DemoCtrl_SpecMenuGeom( int *x, int *y, int *w, int *bodyH ) {
 		*bodyH = 0;
 		return;
 	}
-	DemoCtrl_SpecBtnRect( idx, &bx, &by, &bw, &bh );
+	DemoCtrl_SpecPlayersBtnRect( &bx, &by, &bw, &bh );
 	*x = bx;
 	*y = by + bh + 2;
 	*w = bw;
@@ -1531,6 +1888,7 @@ static void DemoCtrl_SpecUpdateHover( void ) {
 	int	x, y, w, h;
 
 	dc_specHover = -1;
+	dc_specCycleHover = -1;
 	dc_specDispHover = -1;
 	dc_specEditHover = -1;
 	dc_specBarHover = -1;
@@ -1580,6 +1938,10 @@ static void DemoCtrl_SpecUpdateHover( void ) {
 		}
 	}
 	if ( specDrawer.frac >= 0.35f ) {
+		dc_specCycleHover = DemoCtrl_SpecCycleHitTest( dc_cursorX, dc_cursorY );
+		if ( dc_specCycleHover >= 0 ) {
+			return;
+		}
 		dc_specHover = DemoCtrl_SpecHitTest( dc_cursorX, dc_cursorY );
 		if ( dc_specHover >= 0 ) {
 			return;
@@ -1659,19 +2021,7 @@ static void DemoCtrl_SpecDispActivate( int action ) {
 		}
 		break;
 	case SPEC_DISP_HUD:
-		if ( cg_draw2D.integer || cg_drawGun.integer ) {
-			dc_specHudDraw2D = cg_draw2D.integer;
-			dc_specHudDrawGun = cg_drawGun.integer;
-			dc_specHudSaved = qtrue;
-			trap_Cvar_Set( "cg_draw2D", "0" );
-			trap_Cvar_Set( "cg_drawGun", "0" );
-		} else if ( dc_specHudSaved ) {
-			trap_Cvar_Set( "cg_draw2D", va( "%d", dc_specHudDraw2D ? dc_specHudDraw2D : 1 ) );
-			trap_Cvar_Set( "cg_drawGun", va( "%d", dc_specHudDrawGun ) );
-		} else {
-			trap_Cvar_Set( "cg_draw2D", "1" );
-			trap_Cvar_Set( "cg_drawGun", "1" );
-		}
+		CG_SpecHud_UserToggle();
 		break;
 	case SPEC_DISP_VSOUNDS:
 		trap_Cvar_Set( "cg_visualSounds", cg_visualSounds.integer ? "0" : "1" );
@@ -1694,7 +2044,7 @@ static void DemoCtrl_SpecDispBtnRect( int index, int *x, int *y, int *w, int *h 
 	int	bodyX, bodyY, bodyW, bodyH;
 	int	tabX, tabY, tabW, tabH;
 
-	*w = SPEC_BTN_W;
+	*w = SPEC_VIEWS_BTN_W;
 	*h = SPEC_BTN_H;
 	Spec_DispLayout( &bodyX, &bodyY, &bodyW, &bodyH, &tabX, &tabY, &tabW, &tabH );
 	*x = bodyX + 8;
@@ -1846,6 +2196,12 @@ static void DemoCtrl_SpecDrawHoverTip( void ) {
 		Overlay_DrawHoverTip( "Follow this player", x, rowY, w, OVERLAY_SIDE_BTN_H, OVERLAY_TIP_LEFT );
 		return;
 	}
+	if ( dc_specCycleHover == 0 || dc_specCycleHover == 1 ) {
+		DemoCtrl_SpecCycleRect( dc_specCycleHover, &x, &y, &w, &h );
+		Overlay_DrawHoverTip( dc_specCycleHover == 0 ? "Previous player" : "Next player",
+				x, y, w, h, OVERLAY_TIP_LEFT );
+		return;
+	}
 	if ( dc_specBarHover == 0 ) {
 		DemoCtrl_SpecTopRect( 0, &x, &y, &w, &h );
 		Overlay_DrawHoverTip( "^2Open ^7in-game menu", x, y, w, h, OVERLAY_TIP_BELOW );
@@ -1874,7 +2230,11 @@ static void DemoCtrl_SpecDrawHoverTip( void ) {
 	if ( dc_specHover >= 0 ) {
 		n = DemoCtrl_SpecActions( actions, SPEC_BTN_MAX );
 		if ( dc_specHover < n ) {
-			DemoCtrl_SpecBtnRect( dc_specHover, &x, &y, &w, &h );
+			if ( actions[dc_specHover] == SPEC_PLAYERS ) {
+				DemoCtrl_SpecPlayersBtnRect( &x, &y, &w, &h );
+			} else {
+				DemoCtrl_SpecBtnRect( dc_specHover, &x, &y, &w, &h );
+			}
 			Overlay_DrawHoverTip( DemoCtrl_SpecTip( actions[dc_specHover] ), x, y, w, h, OVERLAY_TIP_LEFT );
 		}
 	}
@@ -1892,6 +2252,47 @@ static void DemoCtrl_SpecDrawHoverTip( void ) {
 		Spec_SpawnEditLayout( &sx, &sy, &sw, &sh, &stabX, &stabY, &stabW, &stabH );
 		CG_SpawnEdit_DrawHoverTips( sx, sy, sw, sh );
 	}
+}
+
+static void DemoCtrl_DrawSpecPlayerSelect( qboolean centerHover, vec4_t btnIdle, vec4_t btnHover,
+		vec4_t btnActive, vec4_t border, vec4_t textColor ) {
+	int			side;
+	int			x, y, w, h;
+	int			len;
+	const char	*label;
+	const char	*glyph;
+	float		*fill;
+	qboolean	following;
+
+	for ( side = 0; side < 2; side++ ) {
+		DemoCtrl_SpecCycleRect( side, &x, &y, &w, &h );
+		fill = ( side == dc_specCycleHover ) ? btnHover : btnIdle;
+		CG_FillRect( x, y, w, h, fill );
+		CG_DrawRect( x, y, w, h, 1, border );
+		glyph = ( side == 0 ) ? "<" : ">";
+		len = CG_DrawStrlen( glyph );
+		CG_DrawStringExt( x + ( w - len * OVERLAY_SIDE_CHAR_W ) / 2,
+				y + ( h - OVERLAY_SIDE_CHAR_H ) / 2,
+				glyph, textColor, qtrue, qtrue,
+				OVERLAY_SIDE_CHAR_W, OVERLAY_SIDE_CHAR_H, 0 );
+	}
+	DemoCtrl_SpecPlayersBtnRect( &x, &y, &w, &h );
+	following = DemoCtrl_SpecFollowing();
+	if ( DemoCtrl_SpecActionOn( SPEC_PLAYERS ) ) {
+		fill = btnActive;
+	} else if ( centerHover ) {
+		fill = btnHover;
+	} else {
+		fill = btnIdle;
+	}
+	CG_FillRect( x, y, w, h, fill );
+	CG_DrawRect( x, y, w, h, 1, border );
+	label = DemoCtrl_SpecLabel( SPEC_PLAYERS );
+	len = CG_DrawStrlen( label );
+	CG_DrawStringExt( x + ( w - len * OVERLAY_SIDE_CHAR_W ) / 2,
+			y + ( h - OVERLAY_SIDE_CHAR_H ) / 2,
+			label, textColor, following ? qfalse : qtrue, qtrue,
+			OVERLAY_SIDE_CHAR_W, OVERLAY_SIDE_CHAR_H, 0 );
 }
 
 static void DemoCtrl_DrawSpec( void ) {
@@ -2035,6 +2436,15 @@ static void DemoCtrl_DrawSpec( void ) {
 				OVERLAY_SIDE_CHAR_W, OVERLAY_SIDE_CHAR_H, 0 );
 
 		for ( i = 0; i < n; i++ ) {
+			if ( actions[i] == SPEC_PLAYERS ) {
+				DemoCtrl_SpecBtnRect( i, &x, &y, &w, &h );
+				if ( x + w < bodyX || x > bodyX + bodyW ) {
+					continue;
+				}
+				DemoCtrl_DrawSpecPlayerSelect( ( i == dc_specHover ) ? qtrue : qfalse,
+						btnIdle, btnHover, btnActive, border, textColor );
+				continue;
+			}
 			DemoCtrl_SpecBtnRect( i, &x, &y, &w, &h );
 			if ( x + w < bodyX || x > bodyX + bodyW ) {
 				continue;
@@ -2169,10 +2579,21 @@ static void DemoCtrl_SpecFrame( void ) {
 	}
 
 	following = DemoCtrl_SpecFollowing();
-	if ( !following && !dc_specRig ) {
+	DemoCtrl_SpecFollowTick( following );
+	/*
+	   Dynamic cam hides the game HUD unless it is sitting on a player view.
+	   1st, 3rd, orbit, and free look do not. The previous cg_draw2D / cg_drawGun
+	   values are kept in a cvar so map_restart can put them back.
+	*/
+	if ( dc_specRig && !CG_DemoCams_UsingPlayerView() ) {
+		CG_SpecHud_CamHold();
+	} else {
+		CG_SpecHud_CamRelease();
+	}
+	if ( !following && !dc_specRig && dc_specFollowWant < 0 ) {
 		CG_Orbit_Chase_Set( qfalse );
 	}
-	if ( dc_specOrbitLook && ( !CG_Orbit_Active() || !following ) ) {
+	if ( dc_specOrbitLook && ( !CG_Orbit_Active() || ( !following && dc_specFollowWant < 0 ) ) ) {
 		dc_specOrbitLook = qfalse;
 	}
 	if ( ( following || dc_specRig ) && !dc_specOrbitLook ) {
@@ -2345,6 +2766,7 @@ static qboolean DemoCtrl_SpecKey( int key, qboolean down ) {
 		if ( dc_specMenuHover >= 0 && dc_specMenuHover < dc_specMenuCount
 				&& !CG_SpecMenuClientEliminated( dc_specMenuList[dc_specMenuHover] ) ) {
 			trap_SendConsoleCommand( va( "follow %d\n", dc_specMenuList[dc_specMenuHover] ) );
+			DemoCtrl_SpecNoteFollow( dc_specMenuList[dc_specMenuHover] );
 			DemoCtrl_SpecMenuClose();
 			return qtrue;
 		}
@@ -2392,6 +2814,10 @@ static qboolean DemoCtrl_SpecKey( int key, qboolean down ) {
 		hit = -1;
 		if ( specDrawer.frac >= 0.35f ) {
 			hit = DemoCtrl_SpecHitTest( dc_cursorX, dc_cursorY );
+		}
+		if ( dc_specCycleHover == 0 || dc_specCycleHover == 1 ) {
+			DemoCtrl_SpecCycleFollow( ( dc_specCycleHover == 0 ) ? -1 : 1 );
+			return qtrue;
 		}
 		if ( hit >= 0 && hit < n && actions[hit] == SPEC_PLAYERS ) {
 			if ( dc_specMenuOpen ) {

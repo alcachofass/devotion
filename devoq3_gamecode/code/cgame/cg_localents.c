@@ -1227,6 +1227,9 @@ qboolean CG_AccumDamagePlum( vec3_t org, int damage ) {
 		if ( le->leType != LE_DAMAGEPLUM ) {
 			continue;
 		}
+		if ( le->leFlags & LEF_DAMAGEPLUM_CLASSIC ) {
+			continue;
+		}
 		if ( cg.time - le->startTime > DAMAGE_PLUM_MERGE_MS ) {
 			continue;
 		}
@@ -1295,17 +1298,28 @@ void CG_AddDamagePlum( localEntity_t *le ) {
 		re->shaderRGBA[3] = 0xff;
 
 
-	/* Hold still through the stacking window, then play the original
-	   one-second arc across the rest of the lifetime. A merged hit
-	   restarts startTime before this delay elapses, so the number
-	   does not rewind downward. */
-	deltaTime = ( cg.time - le->startTime - DAMAGE_PLUM_ASCENT_DELAY_MS ) / (float)( DAMAGE_PLUM_TIME - DAMAGE_PLUM_ASCENT_DELAY_MS );
-	if ( deltaTime < 0.0f ) {
-		deltaTime = 0.0f;
-	} else if ( deltaTime > 1.0f ) {
-		deltaTime = 1.0f;
+	if ( le->leFlags & LEF_DAMAGEPLUM_CLASSIC ) {
+		/* One number per hit: drift for the whole one-second life. */
+		deltaTime = ( cg.time - le->startTime ) / (float)DAMAGE_PLUM_CLASSIC_TIME;
+		if ( deltaTime < 0.0f ) {
+			deltaTime = 0.0f;
+		} else if ( deltaTime > 1.0f ) {
+			deltaTime = 1.0f;
+		}
+		VectorCopy( le->pos.trBase, origin );
+	} else {
+		/* Hold still through the stacking window, then play the
+		   arc across the rest of the lifetime. A merged hit
+		   restarts startTime before this delay elapses, so the
+		   number does not rewind downward. */
+		deltaTime = ( cg.time - le->startTime - DAMAGE_PLUM_ASCENT_DELAY_MS ) / (float)( DAMAGE_PLUM_TIME - DAMAGE_PLUM_ASCENT_DELAY_MS );
+		if ( deltaTime < 0.0f ) {
+			deltaTime = 0.0f;
+		} else if ( deltaTime > 1.0f ) {
+			deltaTime = 1.0f;
+		}
+		CG_DamagePlumAnchor( le, origin );
 	}
-	CG_DamagePlumAnchor( le, origin );
 
 	VectorSubtract(cg.refdef.vieworg, origin, dir);
 	CrossProduct(dir, up, vec);

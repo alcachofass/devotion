@@ -5836,7 +5836,7 @@ static cvarTable_t		cvarTable[] = {
 
 	{ &ui_server1, "server1", "107.173.159.62:27960", CVAR_ARCHIVE },
 	{ &ui_server2, "server2", "23.95.216.112:27960", CVAR_ARCHIVE },
-	{ &ui_server3, "server3", "202.189.169.90:27960", CVAR_ARCHIVE },
+	{ &ui_server3, "server3", "104.248.88.152:27960", CVAR_ARCHIVE },
 	{ &ui_server4, "server4", "", CVAR_ARCHIVE },
 	{ &ui_server5, "server5", "", CVAR_ARCHIVE },
 	{ &ui_server6, "server6", "", CVAR_ARCHIVE },

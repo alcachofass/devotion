@@ -176,9 +176,6 @@ static qboolean	dc_seekChaseCam;
 static vec3_t	dc_seekFreeOrigin;
 static vec3_t	dc_seekFreeAngles;
 static int		dc_shotHideFrames;
-static int		dc_savedDraw2D;
-static int		dc_savedDrawGun;
-static qboolean	dc_hudSaved;
 static playerState_t	dc_povHudPs;
 static playerState_t	dc_povHudSavedSnapPs;
 static playerState_t	dc_povHudSavedPredPs;
@@ -233,9 +230,6 @@ static int		dc_moveBits;
 #define DEMOCTRL_MAX_ATTACK_KEYS	16
 static int		dc_attackKeys[DEMOCTRL_MAX_ATTACK_KEYS];
 static int		dc_numAttackKeys;
-static int		dc_freeHudDraw2D;
-static int		dc_freeHudDrawGun;
-static qboolean	dc_freeHudHeld;
 static qboolean	dc_pauseZeroProbed;
 static qboolean	dc_pauseZeroOk;
 static int		dc_pauseWatchTime;
@@ -1653,19 +1647,7 @@ static void DemoCtrl_Activate( int btn ) {
 		trap_Cvar_Set( "cg_visualSounds", cg_visualSounds.integer ? "0" : "1" );
 		break;
 	case DEMOCTRL_HUD:
-		if ( cg_draw2D.integer || cg_drawGun.integer ) {
-			dc_savedDraw2D = cg_draw2D.integer;
-			dc_savedDrawGun = cg_drawGun.integer;
-			dc_hudSaved = qtrue;
-			trap_Cvar_Set( "cg_draw2D", "0" );
-			trap_Cvar_Set( "cg_drawGun", "0" );
-		} else if ( dc_hudSaved ) {
-			trap_Cvar_Set( "cg_draw2D", va( "%d", dc_savedDraw2D ? dc_savedDraw2D : 1 ) );
-			trap_Cvar_Set( "cg_drawGun", va( "%d", dc_savedDrawGun ) );
-		} else {
-			trap_Cvar_Set( "cg_draw2D", "1" );
-			trap_Cvar_Set( "cg_drawGun", "1" );
-		}
+		CG_SpecHud_UserToggle();
 		break;
 	case DEMOCTRL_SHOT:
 		dc_visible = qfalse;
@@ -1872,33 +1854,11 @@ static qboolean DemoCtrl_BindDown( const char *cmd ) {
 }
 
 static void DemoCtrl_FreeCamHudOff( void ) {
-	if ( dc_freeHudHeld ) {
-		return;
-	}
-	dc_freeHudDraw2D = cg_draw2D.integer;
-	dc_freeHudDrawGun = cg_drawGun.integer;
-	dc_freeHudHeld = qtrue;
-	if ( dc_freeHudDraw2D ) {
-		trap_Cvar_Set( "cg_draw2D", "0" );
-	}
-	if ( dc_freeHudDrawGun ) {
-		trap_Cvar_Set( "cg_drawGun", "0" );
-	}
+	CG_SpecHud_CamHold();
 }
 
 static void DemoCtrl_FreeCamHudRestore( void ) {
-	if ( !dc_freeHudHeld ) {
-		return;
-	}
-	if ( dc_freeHudDraw2D ) {
-		trap_Cvar_Set( "cg_draw2D", va( "%d", dc_freeHudDraw2D ) );
-	}
-	if ( dc_freeHudDrawGun ) {
-		trap_Cvar_Set( "cg_drawGun", va( "%d", dc_freeHudDrawGun ) );
-	}
-	dc_freeHudHeld = qfalse;
-	dc_freeHudDraw2D = 0;
-	dc_freeHudDrawGun = 0;
+	CG_SpecHud_CamRelease();
 }
 
 static qboolean DemoCtrl_SnapIntermission( void ) {
